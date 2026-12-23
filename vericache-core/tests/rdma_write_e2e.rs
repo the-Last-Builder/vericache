@@ -26,6 +26,7 @@ use vstd::prelude::*;
 
 const FRAME_SIZE: usize = 4096;
 const KEY: ObjectKey = ObjectKey([4, 2, 4, 1]);
+const ROLE: &str = "VERICACHE_WRITE_E2E_ROLE";
 const ADDRESS: &str = "VERICACHE_WRITE_E2E_ADDRESS";
 const TIMEOUT: Duration = Duration::from_secs(20);
 const IBV_WC_REM_ACCESS_ERR: i32 = 10;
@@ -115,19 +116,64 @@ enum Scenario {
     Unilateral,
 }
 
-fn run(test: &str, scenario: Scenario) {
-    let peer_address = std::env::var(ADDRESS).ok();
-    let node = if peer_address.is_some() { 1 } else { 0 };
+fn open_rdma_device(node: u64) -> Option<DeviceContext> {
     let count = match DeviceContext::count() {
         Ok(count) => count,
         Err(RdmaError(19 | 38)) if std::env::var_os("VERICACHE_REQUIRE_HW").is_none() => 0,
         Err(e) => panic!("cannot enumerate RDMA devices: {e:?}"),
     };
-    let device = (0..count).find_map(|i| {
+    let preferred = std::env::var("VERICACHE_RDMA_DEVICE").ok();
+    (0..count).find_map(|i| {
         let device = DeviceContext::open(i, node).ok()?;
-        device.name().starts_with("mlx5_").then_some(device)
-    });
-    let Some(device) = device else {
+        match preferred.as_deref() {
+            Some(want) => (device.name() == want).then_some(device),
+            None => device.name().starts_with("mlx5_").then_some(device),
+        }
+    })
+}
+
+fn run(test: &str, scenario: Scenario) {
+    let role = std::env::var(ROLE).ok();
+    match role.as_deref() {
+        Some("prefill") => {
+            let address = std::env::var(ADDRESS).expect("missing prefill address");
+            let device = open_rdma_device(1).expect("ConnectX device required for prefill");
+            let deadline = Instant::now() + TIMEOUT;
+            let socket = loop {
+                match TcpStream::connect(&address) {
+                    Ok(socket) => break socket,
+                    Err(_) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("prefill connect to {address} failed: {e}"),
+                }
+            };
+            run_peer(1, &device, TcpTransport::new(socket), scenario);
+            return;
+        }
+        Some("decode") => {
+            let address = std::env::var(ADDRESS).expect("missing decode listen address");
+            let device = open_rdma_device(0).expect("ConnectX device required for decode");
+            let listener = TcpListener::bind(&address).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + TIMEOUT;
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "Decode accept timed out");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                }
+            };
+            run_peer(0, &device, TcpTransport::new(socket), scenario);
+            return;
+        }
+        _ => {}
+    }
+
+    let Some(_probe) = open_rdma_device(0) else {
         assert!(
             std::env::var_os("VERICACHE_REQUIRE_HW").is_none(),
             "ConnectX device required"
@@ -135,45 +181,48 @@ fn run(test: &str, scenario: Scenario) {
         eprintln!("hardware unavailable: no ConnectX RDMA device");
         return;
     };
-    if let Some(address) = peer_address {
-        let socket = TcpStream::connect(address).unwrap();
-        run_peer(node, &device, TcpTransport::new(socket), scenario);
-        return;
-    }
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let mut child = PeerProcess(
+    drop(_probe);
+
+    let probe_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = probe_listener.local_addr().unwrap().to_string();
+    drop(probe_listener);
+
+    let mut decode = PeerProcess(
         Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture"])
-            .env(ADDRESS, listener.local_addr().unwrap().to_string())
+            .env(ROLE, "decode")
+            .env(ADDRESS, &address)
+            .spawn()
+            .unwrap(),
+    );
+    let mut prefill = PeerProcess(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(ROLE, "prefill")
+            .env(ADDRESS, &address)
             .spawn()
             .unwrap(),
     );
     let deadline = Instant::now() + TIMEOUT;
-    let socket = loop {
-        match listener.accept() {
-            Ok((socket, _)) => break socket,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                assert!(
-                    child.0.try_wait().unwrap().is_none(),
-                    "Prefill exited before connect"
-                );
-                assert!(Instant::now() < deadline, "Prefill connection timed out");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) => panic!("accept failed: {e}"),
+    let mut decode_done = None;
+    let mut prefill_done = None;
+    while decode_done.is_none() || prefill_done.is_none() {
+        if decode_done.is_none() {
+            decode_done = decode.0.try_wait().unwrap();
         }
-    };
-    run_peer(node, &device, TcpTransport::new(socket), scenario);
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            assert!(status.success(), "Prefill failed: {status}");
+        if prefill_done.is_none() {
+            prefill_done = prefill.0.try_wait().unwrap();
+        }
+        if decode_done.is_some() && prefill_done.is_some() {
             break;
         }
-        assert!(Instant::now() < deadline, "Prefill exit timed out");
-        std::thread::sleep(Duration::from_millis(5));
+        assert!(Instant::now() < deadline, "RDMA write E2E test timed out");
+        std::thread::sleep(Duration::from_millis(10));
     }
+    let decode_status = decode_done.unwrap();
+    let prefill_status = prefill_done.unwrap();
+    assert!(decode_status.success(), "Decode failed: {decode_status}");
+    assert!(prefill_status.success(), "Prefill failed: {prefill_status}");
 }
 
 // Test-only byte observation after MW destruction, while no operation can
