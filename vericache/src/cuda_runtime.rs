@@ -2,7 +2,7 @@
 #[cfg(verus_only)]
 use transfer::context::EventSourceKind;
 use transfer::context::SlotToken;
-use transfer::cuda::{self, CudaBuffer, CudaHostBuffer, CudaSlice, CudaStream};
+use transfer::cuda::{self, CudaBuffer, CudaHostBuffer, CudaHostRegistration, CudaSlice, CudaStream};
 use transfer::domain::DeviceId;
 use transfer::host::{self, HostContext};
 use transfer::transport::ByteTransport;
@@ -17,7 +17,7 @@ use vericache_core::spec::{CoreError, TimelineId};
 use vericache_core::timeline::TimelineKind;
 use vstd::prelude::{verus, Ghost, Tracked};
 
-use crate::device::{DeviceRuntime, DeviceSlotParts};
+use crate::device::{DeviceRuntime, DeviceSlotParts, PinnedHostRegistration};
 use crate::lease::DeviceLeaseGuard;
 use crate::policy::{EvictionPolicy, PeerRoutingPolicy, TieringPolicy};
 use crate::resources::{GpuConfig, ShardCaps};
@@ -25,6 +25,8 @@ use crate::CacheError;
 
 /// CUDA implementation of the facade's device runtime.
 pub struct CudaRuntime;
+
+impl PinnedHostRegistration for CudaHostRegistration<'_> {}
 
 /// Reusable pinned host buffer and its transfer capabilities.
 pub struct CudaStaging {
@@ -301,6 +303,23 @@ impl DeviceRuntime for CudaRuntime {
         host: &'a HostBackend,
     ) -> Result<(), CacheError> {
         backend.attach_pinned_host(core, host).map_err(CacheError::Core)
+    }
+
+    fn register_pinned_host<'a>(
+        host: &'a HostBackend,
+        device: DeviceId,
+    ) -> Result<Box<dyn PinnedHostRegistration + 'a>, CacheError> {
+        let count = cuda::device_count().map_err(|e| {
+            CacheError::Init(format!("query CUDA devices failed: {e:?}"))
+        })?;
+        if device >= count {
+            return Err(CacheError::Init(format!("CUDA device {device} is unavailable")));
+        }
+        // The CUDA registration is portable across devices and borrows the slab.
+        let registration = cuda::host_register(host.buffer()).map_err(|e| {
+            CacheError::Init(format!("register CUDA host slab failed: {e:?}"))
+        })?;
+        Ok(Box::new(registration))
     }
 
     fn borrow_backend<'a, 'storage: 'a>(backend: &'a CudaBackend<'storage>) -> &'a CudaBackend<'a> {

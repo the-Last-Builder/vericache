@@ -12,8 +12,8 @@ use transfer::context::{
 use transfer::domain::DeviceId;
 use transfer::host::HostContext;
 use transfer::rdma::{
-    AccessFlags, CompletionQueue, DeviceContext, ProtectionDomain, RdmaError,
-    UnconnectedQueuePair, alloc_window, connect_rc, dealloc_window,
+    AccessFlags, CompletionQueue, DeviceAttributes, DeviceContext, ProtectionDomain,
+    QueuePairConfig, RdmaError, UnconnectedQueuePair, alloc_window, connect_rc, dealloc_window,
 };
 use transfer::transport::{ByteTransport, Channel};
 use vericache_core::backends::DeviceAttachment;
@@ -32,7 +32,7 @@ use vstd::prelude::{Ghost, Tracked, verus};
 use crate::cache::VeriCache;
 #[cfg(feature = "cuda")]
 pub use crate::cuda_runtime::{CudaRuntime, GpuSlot, GpuStream};
-use crate::device::DeviceRuntime;
+use crate::device::{DeviceRuntime, PinnedHostRegistration};
 use crate::policy::{EvictionPolicy, PeerMeta, PeerRoutingPolicy, PolicySet, TieringPolicy};
 use crate::{CacheError, DefaultDeviceRuntime};
 
@@ -231,6 +231,10 @@ pub struct RdmaConfig {
     pub windows_per_peer: usize,
     pub cq_depth: usize,
     pub qp_depth: usize,
+    /// Outstanding RDMA reads initiated by this QP. Zero selects 16 before device clamping.
+    pub max_rd_atomic: u8,
+    /// Outstanding RDMA reads served by this QP. Zero selects 16 before device clamping.
+    pub max_dest_rd_atomic: u8,
 }
 
 impl Default for RdmaConfig {
@@ -238,9 +242,126 @@ impl Default for RdmaConfig {
         Self {
             device_name: None,
             gid_index: 0,
-            windows_per_peer: 8,
-            cq_depth: 128,
-            qp_depth: 64,
+            windows_per_peer: 32,
+            cq_depth: 256,
+            qp_depth: 128,
+            max_rd_atomic: 16,
+            max_dest_rd_atomic: 16,
+        }
+    }
+}
+
+fn resolve_qp_config(
+    rcfg: &RdmaConfig,
+    dev_attr: DeviceAttributes,
+) -> Result<QueuePairConfig, CacheError> {
+    if dev_attr.max_qp_init_rd_atomic == 0 || dev_attr.max_qp_rd_atomic == 0 {
+        return Err(CacheError::Init(format!(
+            "RDMA device must support outgoing and incoming RDMA reads (max_qp_init_rd_atomic={}, max_qp_rd_atomic={})",
+            dev_attr.max_qp_init_rd_atomic, dev_attr.max_qp_rd_atomic,
+        )));
+    }
+    let req_init = if rcfg.max_rd_atomic == 0 {
+        16
+    } else {
+        rcfg.max_rd_atomic
+    };
+    let req_resp = if rcfg.max_dest_rd_atomic == 0 {
+        16
+    } else {
+        rcfg.max_dest_rd_atomic
+    };
+    Ok(QueuePairConfig {
+        send_depth: u32::try_from(rcfg.qp_depth)
+            .unwrap_or(u32::MAX)
+            .min(dev_attr.max_qp_wr)
+            .max(1),
+        max_send_sge: 1,
+        max_rd_atomic: req_init.min(dev_attr.max_qp_init_rd_atomic),
+        max_dest_rd_atomic: req_resp.min(dev_attr.max_qp_rd_atomic),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DEVICE: DeviceAttributes = DeviceAttributes {
+        supports_type_2: true,
+        max_qp_wr: 256,
+        max_send_sge: 4,
+        max_read_sge: 4,
+        max_qp_init_rd_atomic: 32,
+        max_qp_rd_atomic: 64,
+    };
+
+    #[test]
+    fn qp_defaults_and_zero_auto_request_16() {
+        let cfg = RdmaConfig::default();
+        assert_eq!(cfg.windows_per_peer, 32);
+        assert_eq!(cfg.cq_depth, 256);
+        assert_eq!(cfg.qp_depth, 128);
+        let expected = QueuePairConfig {
+            send_depth: 128,
+            max_send_sge: 1,
+            max_rd_atomic: 16,
+            max_dest_rd_atomic: 16,
+        };
+        assert_eq!(resolve_qp_config(&cfg, DEVICE).unwrap(), expected);
+        let auto = RdmaConfig {
+            max_rd_atomic: 0,
+            max_dest_rd_atomic: 0,
+            ..cfg
+        };
+        assert_eq!(resolve_qp_config(&auto, DEVICE).unwrap(), expected);
+    }
+
+    #[test]
+    fn qp_limits_are_clamped_independently() {
+        let cfg = RdmaConfig {
+            qp_depth: usize::MAX,
+            max_rd_atomic: 0,
+            max_dest_rd_atomic: 48,
+            ..RdmaConfig::default()
+        };
+        let device = DeviceAttributes {
+            max_qp_wr: 63,
+            max_qp_init_rd_atomic: 8,
+            max_qp_rd_atomic: 32,
+            ..DEVICE
+        };
+        let qp = resolve_qp_config(&cfg, device).unwrap();
+        assert_eq!(qp.send_depth, 63);
+        assert_eq!(qp.max_rd_atomic, 8);
+        assert_eq!(qp.max_dest_rd_atomic, 32);
+        let cfg = RdmaConfig {
+            qp_depth: 0,
+            max_rd_atomic: 1,
+            max_dest_rd_atomic: 2,
+            ..cfg
+        };
+        let qp = resolve_qp_config(&cfg, device).unwrap();
+        assert_eq!(qp.send_depth, 1);
+        assert_eq!(qp.max_rd_atomic, 1);
+        assert_eq!(qp.max_dest_rd_atomic, 2);
+    }
+
+    #[test]
+    fn qp_rejects_either_missing_read_capability() {
+        for device in [
+            DeviceAttributes {
+                max_qp_init_rd_atomic: 0,
+                ..DEVICE
+            },
+            DeviceAttributes {
+                max_qp_rd_atomic: 0,
+                ..DEVICE
+            },
+        ] {
+            assert!(matches!(
+                resolve_qp_config(&RdmaConfig::default(), device),
+                Err(CacheError::Init(_)),
+            ));
         }
     }
 }
@@ -253,6 +374,8 @@ pub struct StorageConfig {
     pub dram_frames: u32,
     pub max_leases: usize,
     pub gpu: Option<GpuConfig>,
+    /// CUDA device for direct host DMA when no HBM tier is configured.
+    pub pin_host_cuda_device: Option<DeviceId>,
     pub nvme: Option<NvmeConfig>,
     pub rdma: Option<RdmaConfig>,
 }
@@ -265,6 +388,7 @@ impl StorageConfig {
             dram_frames,
             max_leases: 64,
             gpu: None,
+            pin_host_cuda_device: None,
             nvme: None,
             rdma: None,
         }
@@ -272,6 +396,11 @@ impl StorageConfig {
 
     pub fn with_gpu(mut self, gpu: GpuConfig) -> Self {
         self.gpu = Some(gpu);
+        self
+    }
+
+    pub fn with_pinned_host(mut self, device_id: DeviceId) -> Self {
+        self.pin_host_cuda_device = Some(device_id);
         self
     }
 
@@ -385,15 +514,29 @@ impl<RT: DeviceRuntime> NodeStorage<RT> {
             .take()
             .ok_or_else(|| CacheError::Init("NodeStorage::attach_tiers already called".into()))?;
 
-        let device = match &self.config.gpu {
+        let gpu = self.config.gpu.as_ref();
+        let pin_host_device = self.config.pin_host_cuda_device.or_else(|| {
+            gpu.filter(|cfg| cfg.pin_host_dram).map(|cfg| cfg.device_id)
+        });
+        let device = match gpu.filter(|cfg| cfg.hbm_frames > 0) {
             Some(gcfg) => {
-                let mut backend = Box::new(RT::new_backend(&mut core, &mut caps, gcfg)?);
-                if gcfg.pin_host_dram {
+                let mut config = gcfg.clone();
+                config.pin_host_dram = pin_host_device.is_some();
+                let mut backend = Box::new(RT::new_backend(&mut core, &mut caps, &config)?);
+                if config.pin_host_dram {
                     RT::attach_pinned_host(&mut backend, &core, &self.host)?;
                 }
                 Some(backend)
             }
             None => None,
+        };
+
+        let host_registration = if device.is_none() {
+            pin_host_device
+                .map(|id| RT::register_pinned_host(&self.host, id))
+                .transpose()?
+        } else {
+            None
         };
 
         let pd = match &self.rdma_device {
@@ -412,12 +555,14 @@ impl<RT: DeviceRuntime> NodeStorage<RT> {
             pd,
             pending_core: Some(core),
             pending_caps: Some(caps),
+            host_registration,
         })
     }
 }
 
 /// Borrows node storage and owns the optional device backend and RDMA protection domain.
 pub struct AttachedStorage<'s, RT: DeviceRuntime = DefaultDeviceRuntime> {
+    host_registration: Option<Box<dyn PinnedHostRegistration + 's>>,
     pub(crate) config: StorageConfig,
     pub(crate) host: &'s HostBackend,
     pub(crate) device: Option<Box<RT::Backend<'s>>>,
@@ -437,7 +582,7 @@ impl<'s, RT: DeviceRuntime> AttachedStorage<'s, RT> {
     ) -> Result<VeriCache<'a, T, E, P, R, RT>, CacheError>
     where
         's: 'a,
-        T: ByteTransport,
+        T: ByteTransport + 'static,
         E: EvictionPolicy,
         P: TieringPolicy,
         R: PeerRoutingPolicy,
@@ -480,6 +625,7 @@ impl<'s, RT: DeviceRuntime> AttachedStorage<'s, RT> {
         let device = self.device.as_deref().map(RT::borrow_backend);
         let mut peer_sessions = Vec::with_capacity(peers.len());
         let mut peer_metas = Vec::with_capacity(peers.len());
+        let mut peer_path_telemetry = Vec::with_capacity(peers.len());
         if !peers.is_empty() {
             let rcfg = self.config.rdma.as_ref().ok_or_else(|| {
                 CacheError::Init("peers supplied without RdmaConfig in StorageConfig".into())
@@ -487,27 +633,36 @@ impl<'s, RT: DeviceRuntime> AttachedStorage<'s, RT> {
             let dev = self
                 .rdma_device
                 .ok_or_else(|| CacheError::Init("RDMA device not initialized".into()))?;
+            let dev_attr = dev.attributes().map_err(|e| {
+                CacheError::Init(format!("DeviceContext::attributes failed: {e:?}"))
+            })?;
+            let qp_config = resolve_qp_config(rcfg, dev_attr)?;
             let pd = self
                 .pd
                 .as_ref()
                 .ok_or_else(|| CacheError::Init("RDMA ProtectionDomain not initialized".into()))?;
 
             for (idx, link) in peers.into_iter().enumerate() {
+                let tcp = (&link.transport as &dyn std::any::Any)
+                    .downcast_ref::<crate::transport::TcpTransport>();
+                peer_path_telemetry.push(tcp.map(crate::transport::TcpTransport::path_telemetry));
                 let cq = CompletionQueue::new(dev, rcfg.cq_depth as i32, caps.mint_rdma())
                     .map_err(|e| CacheError::Init(format!("CompletionQueue::new failed: {e:?}")))?;
                 let psn = link
                     .psn_hint
                     .wrapping_add(((self.config.node_id as u32) << 8) + idx as u32);
-                let reset = UnconnectedQueuePair::new(
+                let reset = UnconnectedQueuePair::new_with_config(
                     pd,
                     &cq,
-                    rcfg.qp_depth as u32,
+                    qp_config,
                     1,
                     rcfg.gid_index,
                     psn,
                     caps.mint_rdma(),
                 )
-                .map_err(|e| CacheError::Init(format!("UnconnectedQueuePair::new failed: {e:?}")))?;
+                .map_err(|e| {
+                    CacheError::Init(format!("UnconnectedQueuePair::new_with_config failed: {e:?}"))
+                })?;
                 let mut channel: Channel<T, VeriCacheAttachment> = Channel::new_with_protocol(
                     link.transport,
                     self.config.node_id,
@@ -588,10 +743,13 @@ impl<'s, RT: DeviceRuntime> AttachedStorage<'s, RT> {
         Ok(VeriCache::from_parts(
             self.config.node_id,
             self.config.frame_size,
+            self.host_registration.is_some(),
+            self.config.nvme.as_ref().map_or(0, |cfg| cfg.nvme_frames),
             engine,
             caps,
             self.pd.as_ref(),
             peer_metas,
+            peer_path_telemetry,
             policy,
             internal_device_stream,
             device_staging,

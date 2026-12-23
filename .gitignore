@@ -10,6 +10,12 @@ target/
 *~
 .DS_Store
 
+# Local working copies, presentations, and PNG exports
+/.scratch/
+*.[pP][pP][tT]
+*.[pP][pP][tT][xX]
+*.[pP][nN][gG]
+
 # Benchmark outputs & Python caches
 experiments/results/
 **/__pycache__/

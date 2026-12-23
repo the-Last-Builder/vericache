@@ -4,10 +4,113 @@
 //!   `set_nonblocking`/`MSG_PEEK` toggles.
 //! - [`NoTransport`]: zero-cost placeholder transport for local-only caches (0 peers).
 
+#[cfg(feature = "rdma")]
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+#[cfg(feature = "rdma")]
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use transfer::transport::ByteTransport;
+#[cfg(feature = "rdma")]
+use transfer::transport::GrantTag;
+#[cfg(feature = "rdma")]
+use vericache_core::backends::rdma::protocol::{
+    ControlPayload, PROTOCOL_MAGIC, READ_GRANT_META_LEN, ReadGrantMeta, decode_control_payload,
+    decode_read_grant_meta,
+};
+
+#[cfg(feature = "rdma")]
+const NVME_WARM_FLAG: u32 = 1 << 31;
+#[cfg(feature = "rdma")]
+const MAX_TELEMETRY_REQUESTS: usize = 4096;
+
+/// Metadata on the TCP envelope only. The verified channel receives the
+/// original bytes, including its original integrity trailer.
+#[derive(Default)]
+#[cfg(feature = "rdma")]
+pub(crate) struct PeerPathTelemetry {
+    outgoing: BTreeMap<u64, (u64, u64)>,
+    incoming: BTreeMap<u64, GrantTag>,
+    revoke_notices: Option<HashSet<GrantTag>>,
+    unilateral_revokes: usize,
+}
+
+#[cfg(feature = "rdma")]
+impl PeerPathTelemetry {
+    pub(crate) fn mark_donor_warm(&mut self, request_id: u64, address: u64, version: u64) {
+        self.outgoing.insert(request_id, (address, version));
+        if self.outgoing.len() > MAX_TELEMETRY_REQUESTS {
+            self.outgoing.pop_first();
+        }
+    }
+
+    pub(crate) fn take_donor_warm(&mut self, request_id: u64, tag: GrantTag) -> bool {
+        self.incoming.remove(&request_id) == Some(tag)
+    }
+
+    pub(crate) fn begin_revoke_count(&mut self) {
+        self.revoke_notices = Some(HashSet::new());
+        self.unilateral_revokes = 0;
+    }
+
+    pub(crate) fn finish_revoke_count(&mut self) -> usize {
+        self.revoke_notices = None;
+        std::mem::take(&mut self.unilateral_revokes)
+    }
+
+    fn observe_revoke_notice(&mut self, grant_tag: GrantTag) {
+        // The core sends a second notice when it escalates to fencing.
+        if let Some(notices) = self.revoke_notices.as_mut()
+            && !notices.insert(grant_tag)
+        {
+            self.unilateral_revokes += 1;
+        }
+    }
+}
+
+#[cfg(feature = "rdma")]
+fn read_revoke_notice(frame: &[u8]) -> Option<GrantTag> {
+    // NOTICE uses a one-byte channel header after the five-byte magic prefix.
+    const NOTICE_BODY_START: usize = 6;
+    const NOTICE_BODY_END: usize = NOTICE_BODY_START + 9;
+    if frame.len() != NOTICE_BODY_END + 4
+        || frame[0] != 0xff
+        || frame[1..5] != PROTOCOL_MAGIC.to_le_bytes()
+        || frame[5] != 5
+    {
+        return None;
+    }
+    match decode_control_payload(&frame[NOTICE_BODY_START..NOTICE_BODY_END])? {
+        ControlPayload::RevokeNotice { grant_tag } => Some(grant_tag),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "rdma")]
+fn read_grant(frame: &[u8]) -> Option<(ReadGrantMeta, GrantTag, u64)> {
+    // Transfer channel framing: magic prefix, READ_GRANT header, payload, CRC32.
+    const MAGIC_PREFIX: usize = 5;
+    const GRANT_HEADER: usize = 29;
+    let meta_start = MAGIC_PREFIX + GRANT_HEADER;
+    if frame.len() != meta_start + READ_GRANT_META_LEN + 4
+        || frame[0] != 0xff
+        || frame[1..5] != PROTOCOL_MAGIC.to_le_bytes()
+        || frame[5] != 1
+    {
+        return None;
+    }
+    let tag = u64::from_le_bytes(frame[6..14].try_into().ok()?);
+    let address = u64::from_le_bytes(frame[14..22].try_into().ok()?);
+    let meta = decode_read_grant_meta(&frame[meta_start..meta_start + READ_GRANT_META_LEN])?;
+    Some((meta, tag, address))
+}
+
+fn frame_len(wire_len: u32) -> usize {
+    #[cfg(feature = "rdma")]
+    let wire_len = wire_len & !NVME_WARM_FLAG;
+    wire_len as usize
+}
 
 const MAX_FRAME_LEN: usize = 32 * 1024 * 1024;
 const READ_CHUNK_SIZE: usize = 16 * 1024;
@@ -22,6 +125,8 @@ pub struct TcpTransport {
     read_buf: Vec<u8>,
     read_pos: usize,
     write_buf: Vec<u8>,
+    #[cfg(feature = "rdma")]
+    path_telemetry: Arc<Mutex<PeerPathTelemetry>>,
 }
 
 impl TcpTransport {
@@ -38,7 +143,14 @@ impl TcpTransport {
             read_buf: Vec::with_capacity(READ_CHUNK_SIZE),
             read_pos: 0,
             write_buf: Vec::with_capacity(256),
+            #[cfg(feature = "rdma")]
+            path_telemetry: Arc::default(),
         })
+    }
+
+    #[cfg(feature = "rdma")]
+    pub(crate) fn path_telemetry(&self) -> Arc<Mutex<PeerPathTelemetry>> {
+        Arc::clone(&self.path_telemetry)
     }
 
     pub fn inner(&self) -> &TcpStream {
@@ -69,7 +181,8 @@ impl TcpTransport {
         let len_bytes: [u8; 4] = self.read_buf[self.read_pos..self.read_pos + 4]
             .try_into()
             .expect("4-byte prefix");
-        let n = u32::from_be_bytes(len_bytes) as usize;
+        let wire_len = u32::from_be_bytes(len_bytes);
+        let n = frame_len(wire_len);
         if n > MAX_FRAME_LEN {
             return Err(io::Error::other("frame exceeds limit"));
         }
@@ -79,6 +192,16 @@ impl TcpTransport {
         let start = self.read_pos + 4;
         let end = start + n;
         let frame = self.read_buf[start..end].to_vec();
+        #[cfg(feature = "rdma")]
+        if wire_len & NVME_WARM_FLAG != 0 {
+            if let Some((meta, tag, _)) = read_grant(&frame) {
+                let mut telemetry = self.path_telemetry.lock().unwrap();
+                telemetry.incoming.insert(meta.request_id, tag);
+                if telemetry.incoming.len() > MAX_TELEMETRY_REQUESTS {
+                    telemetry.incoming.pop_first();
+                }
+            }
+        }
         self.read_pos = end;
         self.maybe_compact();
         Ok(Some(frame))
@@ -93,7 +216,7 @@ impl TcpTransport {
         let len_bytes: [u8; 4] = self.read_buf[self.read_pos..self.read_pos + 4]
             .try_into()
             .expect("4-byte prefix");
-        let n = u32::from_be_bytes(len_bytes) as usize;
+        let n = frame_len(u32::from_be_bytes(len_bytes));
         if n > MAX_FRAME_LEN {
             return Err(io::Error::other("frame exceeds limit"));
         }
@@ -140,6 +263,20 @@ impl ByteTransport for TcpTransport {
         if frame.len() > MAX_FRAME_LEN {
             return Err(io::Error::other("frame exceeds limit"));
         }
+        #[cfg(feature = "rdma")]
+        let n = if let Some((meta, _, address)) = read_grant(frame) {
+            let outgoing = self.path_telemetry.lock().unwrap().outgoing.remove(&meta.request_id);
+            if outgoing == Some((address, meta.version.pack())) {
+                n | NVME_WARM_FLAG
+            } else {
+                n
+            }
+        } else {
+            if let Some(tag) = read_revoke_notice(frame) {
+                self.path_telemetry.lock().unwrap().observe_revoke_notice(tag);
+            }
+            n
+        };
         // Coalesce 4-byte length prefix + payload so control frames go out in a single write().
         self.write_buf.clear();
         self.write_buf.reserve(4 + frame.len());
@@ -266,6 +403,68 @@ impl ByteTransport for NoTransport {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    #[cfg(feature = "rdma")]
+    fn second_revoke_notice_for_a_grant_counts_as_unilateral() {
+        use vericache_core::backends::rdma::protocol::encode_control_payload;
+
+        let mut telemetry = PeerPathTelemetry::default();
+        telemetry.begin_revoke_count();
+        for tag in [7, 8, 8] {
+            let mut frame = vec![0xff];
+            frame.extend_from_slice(&PROTOCOL_MAGIC.to_le_bytes());
+            frame.push(5);
+            frame.extend_from_slice(&encode_control_payload(ControlPayload::RevokeNotice {
+                grant_tag: tag,
+            }));
+            frame.extend_from_slice(&[0; 4]);
+            telemetry.observe_revoke_notice(read_revoke_notice(&frame).unwrap());
+        }
+        assert_eq!(telemetry.finish_revoke_count(), 1);
+        assert_eq!(telemetry.finish_revoke_count(), 0);
+    }
+
+    #[test]
+    #[cfg(feature = "rdma")]
+    fn donor_warm_metadata_crosses_tcp_without_changing_verified_grant_bytes() {
+        use vericache_core::backends::rdma::protocol::encode_read_grant_meta;
+        use vericache_core::spec::{ObjectKey, VersionId};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let mut tx = TcpTransport::new(client).unwrap();
+        let mut rx = TcpTransport::new(server).unwrap();
+        let meta = ReadGrantMeta {
+            request_id: 7,
+            key: ObjectKey([11, 12, 13, 14]),
+            version: VersionId { origin_node: 1, seq: 3 },
+            frame_size: 4096,
+        };
+        let (tag, address) = (21u64, 8192u64);
+        let mut frame = vec![0xff];
+        frame.extend_from_slice(&PROTOCOL_MAGIC.to_le_bytes());
+        frame.push(1);
+        frame.extend_from_slice(&tag.to_le_bytes());
+        frame.extend_from_slice(&address.to_le_bytes());
+        frame.extend_from_slice(&meta.frame_size.to_le_bytes());
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        frame.extend_from_slice(&encode_read_grant_meta(meta));
+        // The transport deliberately leaves the CRC bytes opaque.
+        frame.extend_from_slice(&[1, 2, 3, 4]);
+
+        tx.path_telemetry().lock().unwrap().mark_donor_warm(7, address + 4096, meta.version.pack());
+        tx.send_frame(&frame).unwrap();
+        assert_eq!(rx.recv_frame().unwrap(), frame);
+        assert!(!rx.path_telemetry().lock().unwrap().take_donor_warm(7, tag));
+
+        tx.path_telemetry().lock().unwrap().mark_donor_warm(7, address, meta.version.pack());
+        tx.send_frame(&frame).unwrap();
+        assert_eq!(rx.recv_frame().unwrap(), frame);
+        assert!(rx.path_telemetry().lock().unwrap().take_donor_warm(7, tag));
+        assert!(!rx.path_telemetry().lock().unwrap().take_donor_warm(7, tag));
+    }
 
     #[test]
     fn tcp_transport_nonblocking_buffered_burst_and_large_frame() {

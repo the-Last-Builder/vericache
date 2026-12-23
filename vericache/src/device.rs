@@ -23,6 +23,9 @@ pub struct DeviceSlotParts<'storage, 'slot, D: DeviceBackend<'storage>> {
     pub certificate: Option<Ghost<ValueCertificate>>,
 }
 
+/// Owns a host slab registration until all cache sessions borrowing it have ended.
+pub trait PinnedHostRegistration {}
+
 /// Adapts storage initialization and caller-owned DMA resources to a verified backend.
 pub trait DeviceRuntime: 'static {
     type Backend<'a>: DeviceBackend<'a> + 'a;
@@ -41,6 +44,14 @@ pub trait DeviceRuntime: 'static {
         core: &CacheCore,
         host: &'a HostBackend,
     ) -> Result<(), CacheError>;
+
+    /// Register the host slab for external device DMA without creating a device tier.
+    fn register_pinned_host<'a>(
+        _host: &'a HostBackend,
+        _device: DeviceId,
+    ) -> Result<Box<dyn PinnedHostRegistration + 'a>, CacheError> {
+        Err(CoreError::UnsupportedTier.into())
+    }
 
     /// Shorten a backend's storage lifetime to the lifetime of a cache session.
     fn borrow_backend<'a, 'storage: 'a>(

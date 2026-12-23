@@ -44,7 +44,7 @@ pub use cache::{BatchReadSource, VeriCache};
 #[cfg(all(feature = "cuda", feature = "rdma"))]
 pub use cuda_runtime::{CudaRuntime, GpuSlot, GpuStream};
 #[cfg(feature = "rdma")]
-pub use device::{CpuOnlyRuntime, DeviceRuntime, NoDeviceSlot, NoDeviceStream};
+pub use device::{CpuOnlyRuntime, DeviceRuntime, NoDeviceSlot, NoDeviceStream, PinnedHostRegistration};
 #[cfg(feature = "rdma")]
 pub use lease::{DeviceLeaseGuard, GpuLeaseGuard, HostLeaseGuard};
 pub use policy::{
@@ -128,4 +128,18 @@ pub struct CacheStats {
     pub misses: u64,
     pub policy_victims_rejected: u64,
     pub policy_victims_pinned: u64,
+    pub remote_nvme_warm_hits: u64,
+    pub donor_nvme_warms: u64,
+    pub put_attempts: u64,
+    pub nvme_spills: u64,
+    pub nvme_evictions: u64,
+    pub dram_evictions: u64,
+    pub dram_reclaims: u64,
+    pub mw_coop_revokes: u64,
+    pub mw_unilateral_revokes: u64,
+    pub host_pinned: u8,
+    pub hbm_frames: u32,
+    pub dram_frames: u32,
+    pub nvme_frames: u32,
+    pub gdr_enabled: u8,
 }
