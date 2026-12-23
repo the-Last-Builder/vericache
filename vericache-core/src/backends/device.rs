@@ -1,6 +1,6 @@
 #[cfg(verus_only)]
 use super::{
-    core_transition, slab_bound_to_core, source_fresh_for_ledger, CoreFootprint, VersionFootprint,
+    core_transition, backend_state_preserved, slab_bound_to_core, source_fresh_for_ledger, CoreFootprint, VersionFootprint,
 };
 use super::{BackendResult, DevicePollReport, HostSlabBackend};
 #[cfg(verus_only)]
@@ -452,7 +452,7 @@ pub trait DeviceBackend<'a>: Sized {
             before.well_formed(),
             after.well_formed(),
             self.well_formed(before),
-            core_transition(before, after, fp),
+            core_transition(before, after, fp) || backend_state_preserved(before, after, fp),
             !fp.touched_timelines.contains(self.timeline_id_spec()),
             self.active_put_count_spec() == 0,
             source_fresh_for_ledger(self.stream_spec().source(), after.ledger_spec()@),

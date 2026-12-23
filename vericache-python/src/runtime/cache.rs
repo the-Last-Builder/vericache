@@ -12,24 +12,31 @@ use std::time::{Duration, Instant};
 #[cfg_attr(not(verus_only), allow(unused_imports))]
 use transfer::context::{EventSourceToken, ReadPerm, ShareCap, SlotToken};
 use transfer::rdma::ProtectionDomain;
-use transfer::transport::ByteTransport;
+use transfer::rdma::{RdmaError, alloc_window, modify_queue_pair_error, reconnect_rc, reset_queue_pair};
+use transfer::transport::{ByteTransport, EndpointOrFrame, ReceivedFrame};
 use vericache_core::backends::DeviceBackend;
 use vericache_core::backends::rdma::peer::{FetchOutcome, PeerProgress};
+use vericache_core::backends::rdma::protocol::{
+    ControlPayload, decode_control_payload, decode_write_grant_meta,
+};
 use vericache_core::backends::rdma::pull::PullTarget;
+use vericache_core::backends::rdma::rdma_error;
 use vericache_core::engine::{DistributedEngine, PendingReadGrant};
 use vericache_core::frame::{STATE_EMPTY, STATE_PUBLISHED};
 use vericache_core::kernel::ReadLeaseHandle;
 #[cfg_attr(not(verus_only), allow(unused_imports))]
 use vericache_core::provenance::ValueCertificate;
 use vericache_core::spec::{
-    CoreError, FrameId, ObjectKey, Ticket, TierId, TierKind, VersionId,
+    BACKEND_RDMA, CoreError, FrameId, ObjectKey, Ticket, TierId, TierKind, VersionId,
 };
 #[cfg_attr(not(verus_only), allow(unused_imports))]
 use vstd::prelude::{Ghost, Tracked, verus};
 
 use super::device::DeviceRuntime;
 use super::lease::{DeviceLeaseGuard, HostLeaseGuard};
-use super::resources::{NodeStorage, PeerLink, ShardCaps, StorageConfig};
+use super::resources::{
+    NodeStorage, PeerLink, PendingInboundWriteGrant, ShardCaps, StorageConfig, WritePeer,
+};
 use super::target::{ReadTarget, WriteSource};
 use super::transport::PeerPathTelemetry;
 use super::{CacheError, CacheStats, DefaultDeviceRuntime, GpuReadHit, PollSummary, ReadHit};
@@ -57,7 +64,6 @@ struct PendingPeerNvmeFetch {
 /// Atomically find and `swap_remove` the first element matching `pred` without
 /// ever exposing a raw `Vec` index that could go stale across re-entrant mutations.
 #[inline]
-#[cfg(test)]
 fn pop_matching<T, F>(items: &mut Vec<T>, pred: F) -> Option<T>
 where
     F: Fn(&T) -> bool,
@@ -200,6 +206,7 @@ where
     pd: Option<&'a ProtectionDomain<'a>>,
     peer_metas: Vec<PeerMeta>,
     peer_path_telemetry: Vec<Option<Arc<Mutex<PeerPathTelemetry>>>>,
+    write_peers: Vec<Option<WritePeer<'a, T>>>,
     policy: PolicySet<E, P, R>,
     internal_device_stream: Option<RT::Stream>,
     device_staging: Option<RT::Staging>,
@@ -237,6 +244,7 @@ where
         pd: Option<&'a ProtectionDomain<'a>>,
         peer_metas: Vec<PeerMeta>,
         peer_path_telemetry: Vec<Option<Arc<Mutex<PeerPathTelemetry>>>>,
+        write_peers: Vec<Option<WritePeer<'a, T>>>,
         policy: PolicySet<E, P, R>,
         internal_device_stream: Option<RT::Stream>,
         device_staging: Option<RT::Staging>,
@@ -258,6 +266,7 @@ where
             pd,
             peer_metas,
             peer_path_telemetry,
+            write_peers,
             policy,
             internal_device_stream,
             device_staging,
@@ -347,7 +356,9 @@ where
         if !self.pending_peer_nvme_fetches.is_empty() || !self.deferred_peer_nvme_fetches.is_empty() {
             return true;
         }
-        !self.deferred_peer_fetches.is_empty()
+        self.write_peers.iter().flatten().any(|peer| {
+            !peer.failed && (peer.reconnecting || !peer.active_write_grants.is_empty())
+        }) || !self.deferred_peer_fetches.is_empty()
             || self.peer_metas.iter().any(|peer| {
                 self.engine.peer_pending_grant_count(peer.index).unwrap_or(0) > 0
                     || self.engine.peer_active_lease_count(peer.index).unwrap_or(0) > 0
@@ -1663,12 +1674,258 @@ where
         self.deferred_peer_fetches.clear();
         self.deferred_peer_nvme_fetches.clear();
         self.drain_background_io();
+        for peer_idx in 0..self.write_peers.len() {
+            if self.write_peers[peer_idx].as_ref().is_some_and(|peer| !peer.active_write_grants.is_empty()) {
+                let _ = self.revoke_active_write_grants(peer_idx, true);
+            }
+        }
         if !self.peer_metas.is_empty() {
             self.engine
                 .shutdown_all_peers(Tracked(self.caps.instance.borrow()))
                 .map_err(CacheError::Core)?;
         }
         Ok(())
+    }
+
+    /// Push a resident Host DRAM frame using a one-sided WRITE and visibility read.
+    pub fn push_to_peer(&mut self, peer_idx: usize, key: ObjectKey) -> Result<bool, CacheError> {
+        let Some(peer) = self.write_peers.get_mut(peer_idx).and_then(Option::as_mut) else {
+            return Err(CoreError::InvalidArgument.into());
+        };
+        if peer.failed {
+            return Err(CoreError::WouldConflict.into());
+        }
+        let Some((_, version)) = self.engine.lookup_tier(key, self.engine.host_tier()) else {
+            return Ok(false);
+        };
+        let request_id = peer.next_request_id;
+        peer.next_request_id = request_id
+            .checked_add(1)
+            .ok_or(CoreError::SequenceExhausted)?;
+        self.engine.send_write_control_to(
+            peer_idx,
+            &mut peer.channel,
+            ControlPayload::PushRequest {
+                request_id,
+                key,
+                version,
+            },
+            Tracked(self.caps.instance.borrow()),
+        )?;
+        peer.waiting_request = Some(request_id);
+        let result = (|| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                self.poll_peers_nonblocking()?;
+                let peer = self.write_peers[peer_idx].as_mut().unwrap();
+                if peer.failed {
+                    return Err(CoreError::WouldConflict.into());
+                }
+                if let Some(pending) =
+                    pop_matching(&mut peer.pending_inbound_write_grants, |pending| {
+                        pending.meta.request_id == request_id
+                    })
+                {
+                    let source = self.engine.lookup_tier(key, self.engine.host_tier());
+                    let frame = source
+                        .filter(|(_, current)| *current == version)
+                        .map(|(frame, _)| frame);
+                    if let Some(frame) = frame.filter(|_| {
+                        pending.meta.key == key
+                            && pending.meta.version == version
+                            && pending.meta.frame_size == self.frame_size as u64
+                            && !peer.reconnecting
+                            && peer.qp.is_ready_to_send()
+                            && peer.qp.effective_max_rd_atomic_exec() != 0
+                    }) {
+                        let result = self.engine.push_host_frame_to_peer(
+                            peer_idx,
+                            &mut peer.channel,
+                            &mut peer.qp,
+                            &mut peer.cq,
+                            &peer.slab,
+                            frame,
+                            pending.grant,
+                            &peer.flush_mr.as_slice(),
+                            None,
+                            Tracked(peer.flush_token.borrow_mut()),
+                            Tracked(self.caps.shares.borrow_mut()),
+                            Tracked(self.caps.instance.borrow()),
+                        );
+                        if let Err(error) = result {
+                            if peer.cq.in_flight_count() != 0 || peer.channel.is_closed() {
+                                peer.failed = true;
+                            } else if matches!(
+                                error,
+                                CoreError::Backend {
+                                    kind: BACKEND_RDMA,
+                                    ..
+                                }
+                            ) {
+                                self.start_write_reconnect(peer_idx, false)?;
+                            }
+                            return Err(error.into());
+                        }
+                        self.stats.rdma_writes += 1;
+                        return Ok(true);
+                    }
+                    self.engine.abort_inbound_write_grant_on_peer(
+                        peer_idx,
+                        &mut peer.channel,
+                        pending.grant,
+                    )?;
+                    return Ok(false);
+                }
+                if pop_matching(&mut peer.pending_push_rejects, |id| *id == request_id).is_some() {
+                    return Ok(false);
+                }
+                if Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                std::thread::yield_now();
+            }
+        })();
+        let peer = self.write_peers[peer_idx].as_mut().unwrap();
+        peer.waiting_request = None;
+        peer.pending_push_rejects.retain(|id| *id != request_id);
+        if let Some(pending) = pop_matching(&mut peer.pending_inbound_write_grants, |grant| {
+            grant.meta.request_id == request_id
+        }) {
+            self.engine.abort_inbound_write_grant_on_peer(
+                peer_idx,
+                &mut peer.channel,
+                pending.grant,
+            )?;
+        }
+        result
+    }
+
+    /// Count frames successfully delivered over the selected peer's write QP.
+    pub fn push_batch_to_peer(
+        &mut self,
+        peer_idx: usize,
+        keys: &[ObjectKey],
+    ) -> Result<usize, CacheError> {
+        let mut pushed = 0;
+        for &key in keys {
+            pushed += usize::from(self.push_to_peer(peer_idx, key)?);
+        }
+        Ok(pushed)
+    }
+
+    pub fn revoke_active_write_grants(
+        &mut self,
+        peer_idx: usize,
+        unilateral_only: bool,
+    ) -> Result<(usize, usize), CacheError> {
+        let Some(peer) = self.write_peers.get_mut(peer_idx).and_then(Option::as_mut) else {
+            return Err(CoreError::InvalidArgument.into());
+        };
+        let Some(grant_tag) = peer
+            .active_write_grants
+            .first()
+            .map(|grant| grant.grant_tag)
+        else {
+            return Ok((0, 0));
+        };
+        peer.revoking = true;
+        let result = (|| {
+            if !unilateral_only {
+                let peer = self.write_peers[peer_idx].as_mut().unwrap();
+                let sent = self.engine.send_write_control_to(
+                    peer_idx,
+                    &mut peer.channel,
+                    ControlPayload::WriteRevokeNotice { grant_tag },
+                    Tracked(self.caps.instance.borrow()),
+                );
+                if sent.is_ok() {
+                    for _ in 0..self.cooperative_revoke_spin_budget {
+                        let progress = self.poll_write_peers();
+                        let peer = self.write_peers[peer_idx].as_ref().unwrap();
+                        if peer.active_write_grants.is_empty() {
+                            if peer.last_quarantined_tag == Some(grant_tag) {
+                                return Ok((0, 1));
+                            }
+                            self.stats.rdma_write_revokes_coop += 1;
+                            return Ok((1, 0));
+                        }
+                        if progress.is_err() || peer.failed {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_micros(10));
+                    }
+                }
+            }
+            self.quarantine_active_write_grant(peer_idx)?;
+            // The rkey is gone even if the peer can no longer reply.
+            let _ = self.start_write_reconnect(peer_idx, true);
+            Ok((0, 1))
+        })();
+        self.write_peers[peer_idx].as_mut().unwrap().revoking = false;
+        result
+    }
+
+    fn quarantine_active_write_grant(&mut self, peer_idx: usize) -> Result<(), CacheError> {
+        let peer = self.write_peers[peer_idx].as_mut().unwrap();
+        if peer.cq.in_flight_count() != 0 {
+            return Err(CoreError::WouldConflict.into());
+        }
+        let grant = peer
+            .active_write_grants
+            .first_mut()
+            .ok_or(CoreError::InvalidArgument)?;
+        self.engine.quarantine_write_grant_on_peer(
+            peer_idx,
+            grant,
+            &mut peer.window,
+            &mut peer.qp,
+            &peer.cq,
+        )?;
+        peer.last_quarantined_tag = Some(grant.grant_tag);
+        peer.active_write_grants.clear();
+        self.stats.rdma_write_revokes_unilateral += 1;
+        Ok(())
+    }
+
+    fn start_write_reconnect(
+        &mut self,
+        peer_idx: usize,
+        mut reset: bool,
+    ) -> Result<(), CacheError> {
+        let peer = self.write_peers[peer_idx].as_ref().unwrap();
+        if peer.reconnecting {
+            return Ok(());
+        }
+        if !peer.active_write_grants.is_empty() {
+            self.quarantine_active_write_grant(peer_idx)?;
+            reset = true;
+        }
+        let peer = self.write_peers[peer_idx].as_mut().unwrap();
+        let result = (|| {
+            if peer.cq.in_flight_count() != 0 {
+                return Err(CoreError::WouldConflict);
+            }
+            if !reset {
+                modify_queue_pair_error(&mut peer.qp).map_err(rdma_error)?;
+                reset_queue_pair(&mut peer.qp, &peer.cq).map_err(rdma_error)?;
+            }
+            peer.reconnect_psn = peer.reconnect_psn.wrapping_add(1) & 0xffffff;
+            self.engine.send_write_control_to(
+                peer_idx,
+                &mut peer.channel,
+                ControlPayload::ReconnectBarrier {
+                    epoch: peer.reconnect_psn as u64,
+                },
+                Tracked(self.caps.instance.borrow()),
+            )?;
+            peer.channel
+                .send_endpoint(&peer.qp.reset_endpoint(peer.reconnect_psn))
+                .map_err(|_| rdma_error(RdmaError(-1)))?;
+            Ok(())
+        })();
+        peer.reconnecting = result.is_ok();
+        peer.failed = result.is_err();
+        result.map_err(CacheError::Core)
     }
 
     /// Borrow the underlying distributed engine.
@@ -2578,7 +2835,187 @@ where
             self.in_peer_nvme_warm = false;
         }
 
+        if _allow_nvme_warm {
+            self.poll_write_peers()?;
+        }
         Ok(progress)
+    }
+
+    fn poll_write_peers(&mut self) -> Result<(), CacheError> {
+        for peer_idx in 0..self.write_peers.len() {
+            for _ in 0..128 {
+                let Some(peer) = self.write_peers[peer_idx].as_mut() else {
+                    break;
+                };
+                if peer.failed {
+                    break;
+                }
+                let message = match self.engine.take_peer_write_message_from(
+                    peer_idx,
+                    &mut peer.channel,
+                    Tracked(self.caps.instance.borrow()),
+                ) {
+                    Ok(Some(message)) => message,
+                    Ok(None) => break,
+                    Err(_) => {
+                        peer.failed = true;
+                        break;
+                    }
+                };
+                match message {
+                    EndpointOrFrame::Endpoint(endpoint) if peer.reconnecting => {
+                        let result = reconnect_rc(&mut peer.qp, peer.reconnect_psn, endpoint);
+                        peer.reconnecting = false;
+                        if let Err(error) = result {
+                            peer.failed = true;
+                            return Err(rdma_error(error).into());
+                        }
+                    }
+                    EndpointOrFrame::Frame(ReceivedFrame::Notice(notice)) => {
+                        match decode_control_payload(&notice.user_bytes) {
+                            Some(ControlPayload::PushRequest {
+                                request_id,
+                                key,
+                                version,
+                            }) => {
+                                self.admit_write_request(peer_idx, request_id, key, version)?;
+                            }
+                            Some(ControlPayload::PushReject { request_id }) => {
+                                if peer.waiting_request == Some(request_id) {
+                                    peer.pending_push_rejects.push(request_id);
+                                }
+                            }
+                            Some(ControlPayload::WriteRevokeNotice { grant_tag }) => {
+                                if let Some(pending) = pop_matching(
+                                    &mut peer.pending_inbound_write_grants,
+                                    |pending| pending.grant.tag == grant_tag,
+                                ) {
+                                    peer.pending_push_rejects.push(pending.meta.request_id);
+                                    self.engine.abort_inbound_write_grant_on_peer(
+                                        peer_idx,
+                                        &mut peer.channel,
+                                        pending.grant,
+                                    )?;
+                                }
+                            }
+                            Some(ControlPayload::ReconnectBarrier { .. }) => {
+                                for pending in peer.pending_inbound_write_grants.drain(..) {
+                                    peer.pending_push_rejects.push(pending.meta.request_id);
+                                    self.engine.abort_inbound_write_grant_on_peer(
+                                        peer_idx,
+                                        &mut peer.channel,
+                                        pending.grant,
+                                    )?;
+                                }
+                                self.start_write_reconnect(peer_idx, false)?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    EndpointOrFrame::Frame(ReceivedFrame::WriteGrant(grant)) => {
+                        let meta = decode_write_grant_meta(&grant.user_bytes)
+                            .ok_or(CoreError::InvalidArgument)?;
+                        if peer.waiting_request == Some(meta.request_id) && !peer.reconnecting {
+                            peer.pending_inbound_write_grants
+                                .push(PendingInboundWriteGrant { meta, grant });
+                        } else {
+                            self.engine.abort_inbound_write_grant_on_peer(
+                                peer_idx,
+                                &mut peer.channel,
+                                grant,
+                            )?;
+                        }
+                    }
+                    EndpointOrFrame::Frame(ReceivedFrame::WriteRelease(release)) => {
+                        if let Some(grant) = peer
+                            .active_write_grants
+                            .first()
+                            .filter(|g| g.grant_tag == release.tag)
+                        {
+                            let result = self.engine.complete_write_release_on_peer(
+                                peer_idx,
+                                &peer.qp,
+                                &mut peer.cq,
+                                peer.window.as_mut().ok_or(CoreError::InvalidArgument)?,
+                                grant,
+                                release,
+                                Tracked(self.caps.instance.borrow()),
+                            );
+                            if result.is_err() {
+                                peer.failed = true;
+                            }
+                            let committed = result?;
+                            peer.active_write_grants.clear();
+                            if let Some((frame, key, _)) = committed {
+                                self.policy
+                                    .eviction
+                                    .on_insert(TierKind::HostDram, key, frame);
+                                self.index_insert(TierKind::HostDram, key, frame);
+                            }
+                        }
+                    }
+                    _ => return Err(CoreError::InvalidArgument.into()),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn admit_write_request(
+        &mut self,
+        peer_idx: usize,
+        request_id: u64,
+        key: ObjectKey,
+        version: VersionId,
+    ) -> Result<(), CacheError> {
+        let peer = self.write_peers[peer_idx].as_ref().unwrap();
+        let can_grant = !peer.revoking
+            && !peer.reconnecting
+            && peer.active_write_grants.is_empty()
+            && peer.qp.is_ready_to_send()
+            && peer.cq.in_flight_count() == 0
+            && peer.next_grant_tag != u64::MAX;
+        let ready = can_grant && self.ensure_tier_space(TierKind::HostDram).is_ok();
+        let peer = self.write_peers[peer_idx].as_mut().unwrap();
+        if ready {
+            if peer.window.is_none() {
+                let pd = peer.qp.protection_domain();
+                peer.window = alloc_window(pd, self.caps.mint_rdma()).ok();
+            }
+            if let Some(window) = &mut peer.window {
+                let tag = peer.next_grant_tag;
+                peer.next_grant_tag += 1;
+                match self.engine.grant_write_to_peer(
+                    peer_idx,
+                    &mut peer.channel,
+                    &peer.qp,
+                    &mut peer.cq,
+                    &peer.slab,
+                    window,
+                    0,
+                    tag,
+                    request_id,
+                    key,
+                    version,
+                    Tracked(self.caps.instance.borrow()),
+                ) {
+                    Ok(grant) => {
+                        peer.active_write_grants.push(grant);
+                        self.stats.rdma_write_grants += 1;
+                        return Ok(());
+                    }
+                    Err(CoreError::Backend { .. }) => peer.failed = true,
+                    Err(_) => {}
+                }
+            }
+        }
+        self.engine.send_push_reject_to(
+            peer_idx,
+            &mut peer.channel,
+            request_id,
+            Tracked(self.caps.instance.borrow()),
+        )?;
+        Ok(())
     }
 
     fn take_inbound_grant(&mut self, peer_idx: usize, request_id: u64) -> Option<PendingReadGrant> {

@@ -6,22 +6,24 @@ use std::sync::{Mutex, OnceLock};
 #[cfg_attr(not(verus_only), allow(unused_imports))]
 use transfer::context::{
     AllocSource, EventSourceAllocator, EventSourceKind, EventSourceToken, NodeContext,
-    ShardAllocator, ShardSources, ShareSource, TransferInstance, VersionInstance,
+    ShardAllocator, ShardSources, ShareSource, SlotToken, TransferInstance, VersionInstance,
     VersionSource,
 };
 use transfer::domain::DeviceId;
-use transfer::host::HostContext;
+use transfer::host::{self, HostBuffer, HostContext};
 use transfer::rdma::{
     AccessFlags, CompletionQueue, DeviceAttributes, DeviceContext, ProtectionDomain,
-    QueuePairConfig, RdmaError, UnconnectedQueuePair, alloc_window, connect_rc, dealloc_window,
+    MemoryRegion, MemoryWindow, QueuePair, QueuePairConfig, RdmaError, UnconnectedQueuePair,
+    alloc_window, connect_rc, dealloc_window, register_memory,
 };
-use transfer::transport::{ByteTransport, Channel};
+use transfer::transport::{ByteTransport, Channel, Received};
 use vericache_core::backends::DeviceAttachment;
 use vericache_core::backends::host::HostBackend;
 use vericache_core::backends::nvme::NvmeBackend;
-use vericache_core::backends::rdma::RdmaBackend;
+use vericache_core::backends::rdma::{RdmaBackend, RegisteredSlab};
 use vericache_core::backends::rdma::peer::PeerSession;
-use vericache_core::backends::rdma::protocol::VeriCacheAttachment;
+use vericache_core::backends::rdma::protocol::{VeriCacheAttachment, WriteGrantMeta};
+use vericache_core::backends::rdma::push::ActiveWriteGrant;
 use vericache_core::catalog::Catalog;
 use vericache_core::engine::DistributedEngine;
 use vericache_core::kernel::CacheCore;
@@ -418,6 +420,7 @@ pub struct PeerLink<T: ByteTransport> {
     pub peer_node_id: u64,
     pub transport: T,
     pub psn_hint: u32,
+    pub write_transport: Option<T>,
 }
 
 impl<T: ByteTransport> PeerLink<T> {
@@ -426,8 +429,37 @@ impl<T: ByteTransport> PeerLink<T> {
             peer_node_id,
             transport,
             psn_hint: 0x1000,
+            write_transport: None,
         }
     }
+}
+
+pub(super) struct PendingInboundWriteGrant {
+    pub meta: WriteGrantMeta,
+    pub grant: Received<VeriCacheAttachment>,
+}
+
+pub(super) struct WritePeer<'a, T: ByteTransport> {
+    // Drop the QP before the CQ, MW, and registered buffers.
+    pub qp: QueuePair<'a>,
+    pub cq: CompletionQueue<'a>,
+    pub window: Option<MemoryWindow<'a>>,
+    pub channel: Channel<T, VeriCacheAttachment>,
+    pub slab: RegisteredSlab<'a>,
+    pub flush_mr: MemoryRegion<'a>,
+    #[cfg_attr(not(verus_only), allow(dead_code))]
+    pub flush_token: Tracked<SlotToken>,
+    pub next_request_id: u64,
+    pub next_grant_tag: u64,
+    pub active_write_grants: Vec<ActiveWriteGrant>,
+    pub pending_inbound_write_grants: Vec<PendingInboundWriteGrant>,
+    pub pending_push_rejects: Vec<u64>,
+    pub waiting_request: Option<u64>,
+    pub revoking: bool,
+    pub last_quarantined_tag: Option<u64>,
+    pub reconnect_psn: u32,
+    pub reconnecting: bool,
+    pub failed: bool,
 }
 
 /// Step 1 of zero-`unsafe` initialization: owns the base Host DRAM slab and
@@ -550,6 +582,7 @@ impl<RT: DeviceRuntime> NodeStorage<RT> {
             pending_core: Some(core),
             pending_caps: Some(caps),
             host_registration,
+            write_flush_buffers: Vec::new(),
         })
     }
 }
@@ -564,6 +597,7 @@ pub struct AttachedStorage<'s, RT: DeviceRuntime = DefaultDeviceRuntime> {
     pub(super) pd: Option<ProtectionDomain<'s>>,
     pub(super) pending_core: Option<Box<CacheCore>>,
     pub(super) pending_caps: Option<ShardCaps>,
+    write_flush_buffers: Vec<HostBuffer>,
 }
 
 impl<'s, RT: DeviceRuntime> AttachedStorage<'s, RT> {
@@ -613,6 +647,19 @@ impl<'s, RT: DeviceRuntime> AttachedStorage<'s, RT> {
             None => None,
         };
 
+        let mut write_flush_tokens = Vec::new();
+        for _ in peers.iter().filter(|peer| peer.write_transport.is_some()) {
+            let (buffer, token) = host::alloc(
+                self.host.context(),
+                Tracked(caps.instance.borrow()),
+                Tracked(caps.alloc.borrow_mut()),
+                self.config.frame_size.min(8),
+            ).ok_or_else(|| CacheError::Init("RDMA WRITE flush buffer allocation failed".into()))?;
+            self.write_flush_buffers.push(buffer);
+            write_flush_tokens.push(token);
+        }
+        let mut write_flush = self.write_flush_buffers.iter().zip(write_flush_tokens);
+        let mut write_peers = Vec::with_capacity(peers.len());
         let device = self.device.as_deref().map(RT::borrow_backend);
         let mut peer_sessions = Vec::with_capacity(peers.len());
         let mut peer_metas = Vec::with_capacity(peers.len());
@@ -700,6 +747,43 @@ impl<'s, RT: DeviceRuntime> AttachedStorage<'s, RT> {
                     RT::register_device_slab(backend, &mut rdma, &core, pd, flags)?;
                 }
 
+                let write_peer = if let Some(transport) = link.write_transport {
+                    let (buffer, flush_token) = write_flush.next().expect("one flush buffer per WRITE peer");
+                    let cq = CompletionQueue::new(dev, 4, caps.mint_rdma())
+                        .map_err(|e| CacheError::Init(format!("WRITE CQ creation failed: {e:?}")))?;
+                    let psn = psn & 0xffffff;
+                    let reset = UnconnectedQueuePair::new_with_config(
+                        pd, &cq, qp_config, 1, rcfg.gid_index, psn, caps.mint_rdma(),
+                    ).map_err(|e| CacheError::Init(format!("WRITE QP creation failed: {e:?}")))?;
+                    let mut channel: Channel<T, VeriCacheAttachment> = Channel::new_with_protocol(
+                        transport, self.config.node_id, link.peer_node_id,
+                        Tracked(caps.instance.borrow()),
+                    );
+                    let endpoint = channel.exchange_queue_pair_endpoint(
+                        &reset.endpoint(), Tracked(caps.instance.borrow()),
+                    ).map_err(|_| CacheError::Init("WRITE QP endpoint exchange failed".into()))?;
+                    let qp = connect_rc(reset, endpoint, link.peer_node_id)
+                        .map_err(|e| CacheError::Init(format!("WRITE QP connect failed: {e:?}")))?;
+                    let slab = RegisteredSlab::register_host(
+                        &core, pd, self.host.buffer(), self.host.tier_id(),
+                        self.host.first_frame(), self.host.num_frames(), flags,
+                    )?;
+                    let flush_mr = register_memory(
+                        pd, buffer, AccessFlags { local_write: true, mw_bind: false },
+                    ).map_err(|e| CacheError::Init(format!("WRITE flush buffer registration failed: {e:?}")))?;
+                    Some(WritePeer {
+                        qp, cq, window: None, channel, slab, flush_mr, flush_token,
+                        next_request_id: 1, next_grant_tag: 1,
+                        active_write_grants: Vec::new(),
+                        pending_inbound_write_grants: Vec::new(),
+                        pending_push_rejects: Vec::new(),
+                        waiting_request: None, revoking: false, last_quarantined_tag: None,
+                        reconnect_psn: psn, reconnecting: false, failed: false,
+                    })
+                } else {
+                    None
+                };
+                write_peers.push(write_peer);
                 let session = PeerSession::new(rdma, channel, &core);
                 peer_sessions.push(session);
                 peer_metas.push(PeerMeta {
@@ -741,6 +825,7 @@ impl<'s, RT: DeviceRuntime> AttachedStorage<'s, RT> {
             self.pd.as_ref(),
             peer_metas,
             peer_path_telemetry,
+            write_peers,
             policy,
             internal_device_stream,
             device_staging,

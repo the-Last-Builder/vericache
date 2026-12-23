@@ -15,6 +15,7 @@ from ._ffi import (
     VeriCacheHitInfoC,
     VeriCachePeerSpecC,
     VeriCacheStatsC,
+    VeriCacheWriteStatsC,
     last_error,
     load_lib,
 )
@@ -82,6 +83,14 @@ class CacheStats:
     dram_frames: int = 0
     nvme_frames: int = 0
     gdr_enabled: int = 0
+
+
+@dataclass(frozen=True)
+class WriteStats:
+    rdma_writes: int
+    rdma_write_grants: int
+    rdma_write_revokes_coop: int
+    rdma_write_revokes_unilateral: int
 
 
 def key_from_bytes(payload: bytes) -> ObjectKey:
@@ -644,6 +653,50 @@ class VeriCacheClient:
         mv = memoryview(buf)
         return [bytes(mv[i * 32 : (i + 1) * 32]) for i in range(n)]
 
+    def push_batch_to_peer(
+        self, keys: Sequence[ObjectKey | bytes], peer_node_id: int
+    ) -> int:
+        """Return the number of frames pushed to the selected peer."""
+        h = self._require_handle()
+        if not 0 <= peer_node_id < 1 << 64:
+            raise ValueError("peer_node_id must fit in uint64")
+        push = getattr(self._lib, "vericache_push_batch_to_peer", None)
+        if push is None:
+            raise VeriCacheError("native library lacks RDMA WRITE push support")
+        pushed = ctypes.c_size_t()
+        if push(h, _pack_keys(keys), len(keys), peer_node_id, ctypes.byref(pushed)) != 0:
+            raise VeriCacheError(last_error(self._lib))
+        return pushed.value
+
+    def revoke_peer_writes(
+        self, peer_node_id: int, unilateral_only: bool = False
+    ) -> tuple[int, int]:
+        """Return the counts of cooperative and unilateral write revocations."""
+        h = self._require_handle()
+        if not 0 <= peer_node_id < 1 << 64:
+            raise ValueError("peer_node_id must fit in uint64")
+        revoke = getattr(self._lib, "vericache_revoke_peer_writes", None)
+        if revoke is None:
+            raise VeriCacheError("native library lacks RDMA WRITE revocation support")
+        cooperative = ctypes.c_size_t()
+        unilateral = ctypes.c_size_t()
+        if revoke(
+            h, peer_node_id, int(bool(unilateral_only)), ctypes.byref(cooperative),
+            ctypes.byref(unilateral),
+        ) != 0:
+            raise VeriCacheError(last_error(self._lib))
+        return cooperative.value, unilateral.value
+
+    def write_stats(self) -> WriteStats:
+        h = self._require_handle()
+        native = getattr(self._lib, "vericache_write_stats", None)
+        if native is None:
+            raise VeriCacheError("native library lacks RDMA WRITE statistics")
+        snapshot = VeriCacheWriteStatsC()
+        if native(h, ctypes.byref(snapshot)) != 0:
+            raise VeriCacheError(last_error(self._lib))
+        return WriteStats(**{name: getattr(snapshot, name) for name, _ in snapshot._fields_})
+
     def spill_to_nvme(self, key: ObjectKey) -> bool:
         h = self._require_handle()
         rc = self._lib.vericache_spill_to_nvme(h, _pack_key(key))
@@ -688,6 +741,7 @@ __all__ = [
     "VeriCacheClient",
     "VeriCacheError",
     "VersionId",
+    "WriteStats",
     "key_from_bytes",
     "key_from_u64",
 ]

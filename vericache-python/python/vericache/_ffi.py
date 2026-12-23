@@ -71,6 +71,15 @@ class VeriCacheStatsC(ctypes.Structure):
     ]
 
 
+class VeriCacheWriteStatsC(ctypes.Structure):
+    _fields_ = [
+        ("rdma_writes", ctypes.c_uint64),
+        ("rdma_write_grants", ctypes.c_uint64),
+        ("rdma_write_revokes_coop", ctypes.c_uint64),
+        ("rdma_write_revokes_unilateral", ctypes.c_uint64),
+    ]
+
+
 _LIB: ctypes.CDLL | None = None
 
 
@@ -245,6 +254,33 @@ def load_lib() -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_uint8),
     ]
     lib.vericache_contains_batch_local_flags.restype = ctypes.c_int32
+
+    push_batch = getattr(lib, "vericache_push_batch_to_peer", None)
+    if push_batch is not None:
+        push_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_size_t,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        push_batch.restype = ctypes.c_int32
+
+    revoke_writes = getattr(lib, "vericache_revoke_peer_writes", None)
+    if revoke_writes is not None:
+        revoke_writes.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint8,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        revoke_writes.restype = ctypes.c_int32
+
+    write_stats = getattr(lib, "vericache_write_stats", None)
+    if write_stats is not None:
+        write_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(VeriCacheWriteStatsC)]
+        write_stats.restype = ctypes.c_int32
 
     lib.vericache_take_evicted_keys.argtypes = [
         ctypes.c_void_p,

@@ -1,3 +1,5 @@
+#[cfg(verus_only)]
+use crate::backends::backend_state_preserved;
 use super::peer::PeerSession;
 use super::*;
 use transfer::transport::ByteTransport;
@@ -220,7 +222,7 @@ pub(crate) proof fn lemma_core_transition_preserves_rdma<'a>(
     requires
         before.well_formed(),
         after.well_formed(),
-        core_transition(before, after, fp),
+        core_transition(before, after, fp) || backend_state_preserved(before, after, fp),
         rdma_backend.well_formed(before),
         !fp.touched_timelines.contains(rdma_backend.timeline_id),
         rdma_backend.pins_untouched(fp),
@@ -392,7 +394,7 @@ pub(crate) proof fn lemma_core_transition_preserves_peer_session<'a, T: ByteTran
     requires
         before.well_formed(),
         after.well_formed(),
-        core_transition(before, after, fp),
+        core_transition(before, after, fp) || backend_state_preserved(before, after, fp),
         session.well_formed(before),
         !fp.touched_timelines.contains(session.rdma.timeline_id),
         session.rdma.pins_untouched(fp),

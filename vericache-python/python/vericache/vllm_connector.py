@@ -5,6 +5,9 @@ Supports two usage modes through the same `VeriCacheConnector` class:
    - Loaded via `--kv-transfer-config '{"kv_connector":"VeriCacheConnector",
      "kv_connector_module_path":"vericache.vllm_connector","kv_role":"kv_both",
      "kv_connector_extra_config":{...}}'`.
+   - For PD disaggregation, `pd_role` in the extra config can override the
+     `kv_producer`/`kv_consumer` roles. A Prefill worker with
+     `pd_decode_peer_node_id` schedules RDMA WRITE pushes after its DRAM saves.
    - Implements `SupportsHMA` (`request_finished_all_groups`, lookahead block
      hashes, hybrid FullAttention + SlidingWindow + Mamba/short-conv groups,
      such as Thinking Machines' looped hybrid `Inkling-2-Mini`).
@@ -40,6 +43,21 @@ from . import HitInfo, HitLocation, ObjectKey, PeerSpec, VeriCacheClient, key_fr
 from .directory import ClusterDirectoryClient
 
 logger = logging.getLogger("vericache.vllm_connector")
+
+
+def _pd_config(transfer_config: Any, extra_config: dict[str, Any]) -> tuple[str | None, int | None]:
+    role = extra_config.get("pd_role")
+    if role is None:
+        role = {"kv_producer": "prefill", "kv_consumer": "decode"}.get(
+            getattr(transfer_config, "kv_role", None)
+        )
+    elif role not in ("prefill", "decode"):
+        raise ValueError('pd_role must be "prefill" or "decode"')
+    peer = extra_config.get("pd_decode_peer_node_id")
+    if peer is not None and (type(peer) is not int or not 0 <= peer < 1 << 64):
+        raise ValueError("pd_decode_peer_node_id must be a uint64 integer")
+    return role, peer if role == "prefill" else None
+
 
 _HAS_VLLM = False
 try:
@@ -535,6 +553,9 @@ class _VeriCacheHmaWorker:
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.extra_config = dict(extra_config)
+        _, self._pd_decode_peer_node_id = _pd_config(
+            getattr(vllm_config, "kv_transfer_config", None), extra_config
+        )
 
         self.client: VeriCacheClient | None = None
         self.device: Any = None
@@ -1094,6 +1115,15 @@ class _VeriCacheHmaWorker:
                 with self._io_lock:
                     self._prof_store_put_ms += dt_put_ms
                 committed += n_ok
+                if self._pd_decode_peer_node_id is not None and n_ok > 0:
+                    pushed = self.client.push_batch_to_peer(
+                        sub_keys[:n_ok], self._pd_decode_peer_node_id
+                    )
+                    if pushed < n_ok:
+                        logger.warning(
+                            "VeriCacheConnector[SAVE] event=%d pushed %d/%d blocks to node %d",
+                            store_event, pushed, n_ok, self._pd_decode_peer_node_id,
+                        )
                 if n_ok < len(sub_keys):
                     logger.warning(
                         "VeriCacheConnector[SAVE] event=%d partial commit %d/%d",
@@ -1526,6 +1556,9 @@ class VeriCacheConnector(KVConnectorBase_V1, SupportsHMA):
         self.kv_layout = kv_layout
         self.remote_lookup_fn = remote_lookup_fn
         self.on_save_keys_fn = on_save_keys_fn
+        transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+        extra_config = getattr(transfer_config, "kv_connector_extra_config", None) or {}
+        self._pd_role, self._pd_decode_peer_node_id = _pd_config(transfer_config, extra_config)
 
         # Standalone Scheduler/Worker state
         self._matched_digests: dict[str, list[bytes]] = {}
@@ -1567,9 +1600,6 @@ class VeriCacheConnector(KVConnectorBase_V1, SupportsHMA):
 
         if not self._standalone_mode:
             assert _HAS_VLLM, "Real vLLM mode requires vllm to be installed"
-            extra_config = (
-                getattr(self._kv_transfer_config, "kv_connector_extra_config", None) or {}
-            )
             has_nvme = bool(extra_config.get("nvme_dir"))
             self._cache_hit_source = CacheHitSource.DISK if has_nvme else CacheHitSource.HOST
 
@@ -1782,9 +1812,10 @@ class VeriCacheConnector(KVConnectorBase_V1, SupportsHMA):
                     if local_matched <= 0:
                         break
 
-            remote_matched = 0
+            external_matched = 0
+            push_lookup = self._local_lookup_client if self._pd_role == "decode" else None
             if (
-                self._sched_dir_client is not None
+                (push_lookup is not None or self._sched_dir_client is not None)
                 and not getattr(request, "skip_reading_external_kv", False)
                 and not getattr(request, "skip_reading_prefix_cache", False)
                 and len(self._hma_scheduler.cpu_kv_cache_config.kv_cache_groups) == 1
@@ -1809,35 +1840,42 @@ class VeriCacheConnector(KVConnectorBase_V1, SupportsHMA):
                             )
                             for h in rem_hashes
                         ]
-                        if hasattr(self._sched_dir_client, "exists_remote_prefix"):
-                            contig = self._sched_dir_client.exists_remote_prefix(cand_keys)
-                        else:
-                            flags = self._sched_dir_client.exists_remote_batch(cand_keys)
-                            contig = 0
-                            for f in flags:
-                                if f:
-                                    contig += 1
-                                else:
-                                    break
+                        pushed_prefix = 0
+                        if push_lookup is not None:
+                            flags = push_lookup.contains_batch_local(cand_keys) or []
+                            pushed_prefix = next(
+                                (i for i, hit in enumerate(flags) if not hit), len(flags)
+                            )
+                        remote_prefix = 0
+                        remaining = cand_keys[pushed_prefix:]
+                        if remaining and self._sched_dir_client is not None:
+                            if hasattr(self._sched_dir_client, "exists_remote_prefix"):
+                                remote_prefix = self._sched_dir_client.exists_remote_prefix(remaining)
+                            else:
+                                flags = self._sched_dir_client.exists_remote_batch(remaining)
+                                remote_prefix = next(
+                                    (i for i, hit in enumerate(flags) if not hit), len(flags)
+                                )
+                        contig = pushed_prefix + remote_prefix
                         if contig > 0:
-                            remote_matched = contig * blk_sz
+                            external_matched = contig * blk_sz
                             self._pending_remote_hits[request.request_id] = (
                                 local_matched,
                                 cand_keys[:contig],
                                 num_computed_tokens,
                             )
-                            self._sched_remote_hit_blocks += contig
+                            self._sched_remote_hit_blocks += remote_prefix
 
-            total_matched = local_matched + remote_matched
-            is_async = bool(local_async or remote_matched > 0)
+            total_matched = local_matched + external_matched
+            is_async = bool(local_async or external_matched > 0)
             if total_matched > 0:
                 logger.debug(
                     "VeriCacheConnector[SCHEDULER]: EXTERNAL HIT req=%s "
-                    "computed=%d local=%d remote=%d (async=%s)",
+                    "computed=%d scheduler_local=%d external=%d (async=%s)",
                     request.request_id,
                     num_computed_tokens,
                     local_matched,
-                    remote_matched,
+                    external_matched,
                     is_async,
                 )
             return total_matched, is_async
@@ -2435,7 +2473,10 @@ class VeriCacheConnector(KVConnectorBase_V1, SupportsHMA):
             raw_u8 = gathered.view(torch.uint8).reshape(n_blocks, frame_size)
             base_ptr = raw_u8.data_ptr()
             src_ptrs = [base_ptr + i * frame_size for i in range(n_blocks)]
-            self.client.put_gpu_batch(keys, src_ptrs, cuda_stream=stream)
+            if self._pd_decode_peer_node_id is None:
+                self.client.put_gpu_batch(keys, src_ptrs, cuda_stream=stream)
+            else:
+                n_blocks = self.client.put_gpu_dram_batch(keys, src_ptrs, cuda_stream=stream)
         else:
             for blk_id, key in zip(flat_block_ids, keys):
                 if self.kv_layout == "2_N_...":
@@ -2443,6 +2484,11 @@ class VeriCacheConnector(KVConnectorBase_V1, SupportsHMA):
                 else:
                     blk = kv_layer[blk_id].contiguous()
                 self.client.put_host(key, blk.view(torch.uint8).numpy().tobytes())
+
+        if self._pd_decode_peer_node_id is not None and n_blocks > 0:
+            pushed = self.client.push_batch_to_peer(keys[:n_blocks], self._pd_decode_peer_node_id)
+            if pushed < n_blocks:
+                logger.warning("VeriCacheConnector[SAVE] pushed %d/%d blocks", pushed, n_blocks)
 
         if self.on_save_keys_fn is not None and layer_name == self.probe_layer_name:
             self.on_save_keys_fn(keys)

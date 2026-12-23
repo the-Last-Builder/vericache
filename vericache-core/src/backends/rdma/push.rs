@@ -26,11 +26,17 @@ use transfer::domain::TransferEvent;
 #[cfg(verus_only)]
 use transfer::transport::{attachment_frontier, slot_matches, ChannelAttachment, GrantKind};
 use transfer::transport::{ByteTransport, Channel, Received, ReceivedFrame, Statement};
+#[cfg(verus_only)]
+use vericache_kernel::compose::{
+    optional_set, CoreFootprint, VersionFootprint,
+};
+#[cfg(verus_only)]
+use crate::backends::{backend_state_preserved, lemma_backend_state_refl};
 use vstd::prelude::*;
 
 verus! {
 
-broadcast use {vstd::map::group_map_lemmas, vstd::imap::group_imap_lemmas};
+broadcast use {vstd::map::group_map_lemmas, vstd::imap::group_imap_lemmas, vstd::iset::group_iset_lemmas};
 
 /// Wait for the only outstanding WR on an otherwise idle CQ. A timeout or
 /// poll error leaves the WR pending so its owner can drain the CQ before reset.
@@ -189,6 +195,15 @@ pub fn invalidate_write_window(
     }
 }
 
+pub open spec fn write_footprint(frame: Option<FrameId>) -> CoreFootprint {
+    CoreFootprint {
+        allowed_sources: None,
+        touched_init_frames: optional_set(frame),
+        versions: VersionFootprint::any(),
+        ..CoreFootprint::preserve_all(None, None)
+    }
+}
+
 /// Decode's initializing frame and the Type-2 MW that exposes it to its peer.
 pub struct ActiveWriteGrant {
     pub grant_tag: u64,
@@ -248,6 +263,7 @@ pub fn grant_write_to_peer<T: ByteTransport>(
         old(window).node() == old(core).node(),
         old(window).pd_id() == qp.pd_id(),
     ensures
+        backend_state_preserved(old(core), final(core), write_footprint(None)),
         final(core).well_formed(),
         final(core).kernel_view() == old(core).kernel_view(),
         final(core).frames_spec().same_directory(&old(core).frames_spec()),
@@ -279,7 +295,21 @@ pub fn grant_write_to_peer<T: ByteTransport>(
     proof {
         reveal(slab_bound_to_core);
     }
-    let (write_handle, token) = core.begin_write_version(slab.tier, key, version)?;
+    let (write_handle, token) = match core.begin_write_version(slab.tier, key, version) {
+        Ok(reservation) => reservation,
+        Err(e) => {
+            proof { lemma_backend_state_refl(core, write_footprint(None)); }
+            return Err(e);
+        },
+    };
+    let ghost reserved = *core;
+    proof {
+        reveal(crate::frame::FrameTable::same_layout);
+        reveal(crate::frame::FrameTable::same_directory);
+        reveal(crate::frame::FrameTable::preserves_initializing);
+        reveal(crate::frame::FrameTable::preserves_fenced_leases);
+        assert(backend_state_preserved(old(core), core, write_footprint(None)));
+    }
     proof {
         reveal(crate::frame::FrameTable::same_directory);
         let f = write_handle.frame;
@@ -303,6 +333,17 @@ pub fn grant_write_to_peer<T: ByteTransport>(
         Ok(cap) => cap,
         Err(e) => {
             core.abort_write(write_handle, token);
+            proof {
+                assert forall|f: FrameId|
+                    f.0 < old(core).frames_spec().metas_spec().len() &&
+                    (#[trigger] old(core).frames_spec().meta(f)).state == crate::frame::STATE_INITIALIZING
+                    implies core.frames_spec().frame(f) == old(core).frames_spec().frame(f)
+                        && core.frames_spec().meta(f) == old(core).frames_spec().meta(f)
+                        && core.frames_spec().ovf(f) == old(core).frames_spec().ovf(f) by {
+                    assert(f != write_handle.frame);
+                    assert(reserved.frames_spec().meta(f) == old(core).frames_spec().meta(f));
+                }
+            }
             return Err(e);
         },
     };
@@ -354,6 +395,7 @@ pub fn grant_write_to_peer<T: ByteTransport>(
 }
 
 /// Apply an already validated WRITE_RELEASE after revoking the rkey.
+#[verifier::rlimit(200)]
 pub fn complete_write_release(
     core: &mut CacheCore,
     grant: &ActiveWriteGrant,
@@ -401,6 +443,7 @@ pub fn complete_write_release(
             release.statement@,
         ),
     ensures
+        backend_state_preserved(old(core), final(core), write_footprint(Some(grant.write_handle.frame))),
         final(core).well_formed(),
         final(core).all_versions_bound(),
         final(cq).same_queue(*old(cq)),
@@ -415,6 +458,12 @@ pub fn complete_write_release(
         r == Ok(false) ==> final(core).frames_spec().meta(grant.write_handle.frame).state
             == crate::frame::STATE_EMPTY,
 {
+    proof {
+        lemma_backend_state_refl(old(core), write_footprint(Some(grant.write_handle.frame)));
+        reveal(crate::frame::FrameTable::preserves_initializing);
+        reveal(crate::frame::FrameTable::preserves_fenced_leases);
+        reveal(crate::frame::FrameTable::same_directory);
+    }
     let Some((meta, version)) = decode_write_release_payload(&release.user_bytes) else {
         return Err(CoreError::InvalidArgument);
     };
@@ -460,6 +509,15 @@ pub fn complete_write_release(
     };
     if meta.committed {
         let tracked evidence = commit.tracked_unwrap();
+        // Keep the pre-publication facts available through the kernel publication
+        // interface, which describes the incoming statement rather than all
+        // existing ledger components individually.
+        let tracked baseline = core.borrow_ledger();
+        let tracked submitted = instance.duplicate_submitted(&baseline.submitted);
+        let tracked knows = instance.duplicate_knows(&baseline.knows);
+        let tracked succeeded = baseline.succeeded.duplicate();
+        let tracked revoked = instance.duplicate_revoked(&baseline.revoked);
+        core.verify_version_binding(grant.version, Tracked(&evidence.version_binding));
         core.finish_remote_write(
             handle,
             Tracked(tok),
@@ -469,6 +527,13 @@ pub fn complete_write_release(
             Ghost(evidence.cert),
             Tracked(instance),
         );
+        proof {
+            lemma_core_wf_facts(core);
+            lemma_core_wf_facts(old(core));
+            assert(old(core).frames_spec().versions_spec()@.submap_of(core.frames_spec().versions_spec()@));
+        }
+        core.merge_peer_statement(Tracked(submitted), Tracked(knows), Tracked(succeeded), Tracked(instance));
+        core.record_revoked_map(Tracked(revoked));
     } else {
         let ghost closure = statement.closure();
         core.merge_peer_statement(
@@ -696,7 +761,7 @@ pub fn push_host_frame_to_peer<T: ByteTransport>(
     frame: FrameId,
     grant: Received<VeriCacheAttachment>,
     scratch: &rdma::MemoryRegionSlice,
-    reconnect_psn: u32,
+    reconnect_psn: Option<u32>,
     Tracked(scratch_tok): Tracked<&mut SlotToken>,
     Tracked(shares): Tracked<&mut ShareSource>,
     Tracked(instance): Tracked<&TransferInstance>,
@@ -717,7 +782,7 @@ pub fn push_host_frame_to_peer<T: ByteTransport>(
         old(cq).well_formed(),
         old(qp).effective_max_rd_atomic() > 0,
         old(cq).in_flight().is_empty(),
-        reconnect_psn <= 0xffffff,
+        reconnect_psn matches Some(psn) ==> psn <= 0xffffff,
         slab.well_formed(old(core), old(qp).pd_id()),
         slab.mr_spec().gpu_device_spec() is None,
         slab.owns(frame),
@@ -759,6 +824,7 @@ pub fn push_host_frame_to_peer<T: ByteTransport>(
         old(shares).id() == instance.id(),
         old(shares).node() == old(core).node(),
     ensures
+        backend_state_preserved(old(core), final(core), write_footprint(None)),
         final(core).well_formed(),
         final(core).all_versions_bound(),
         final(core).spec_spec() == old(core).spec_spec(),
@@ -775,6 +841,13 @@ pub fn push_host_frame_to_peer<T: ByteTransport>(
 {
     hide(CacheCore::well_formed);
     hide(crate::provenance::replica_valid);
+    proof {
+        lemma_backend_state_refl(old(core), write_footprint(None));
+        reveal(crate::frame::FrameTable::same_layout);
+        reveal(crate::frame::FrameTable::same_directory);
+        reveal(crate::frame::FrameTable::preserves_initializing);
+        reveal(crate::frame::FrameTable::preserves_fenced_leases);
+    }
     let Some(meta) = decode_write_grant_meta(&grant.user_bytes) else {
         return Err(CoreError::InvalidArgument);
     };
@@ -785,9 +858,9 @@ pub fn push_host_frame_to_peer<T: ByteTransport>(
     let tracked statement = grant.statement.get();
     let ghost closure = statement.closure();
     core.merge_peer_statement(
-        Tracked(statement.submitted),
-        Tracked(statement.knows),
-        Tracked(statement.succeeded),
+        Tracked(instance.duplicate_submitted(&statement.submitted)),
+        Tracked(instance.duplicate_knows(&statement.knows)),
+        Tracked(statement.succeeded.duplicate()),
         Tracked(instance),
     );
     proof {
@@ -811,12 +884,29 @@ pub fn push_host_frame_to_peer<T: ByteTransport>(
             frame,
         );
     }
-    let (lease, version, cert, share) = core.acquire_local_lease(
+    let (lease, version, cert, share) = match core.acquire_local_lease(
         frame,
         true,
         Tracked(shares),
         Tracked(instance),
-    )?;
+    ) {
+        Ok(lease) => lease,
+        Err(e) => {
+            send_write_release(
+                channel, grant.tag, meta.request_id, None, remote, Tracked(statement), Tracked(None),
+            )?;
+            return Err(e);
+        },
+    };
+    let ghost leased = *core;
+    proof {
+        assert forall|s: int| 0 <= s < old(core).active_leases_spec().len()
+            && (#[trigger] old(core).active_leases_spec()[s] matches Some(l) && l.internal)
+            implies core.active_leases_spec()[s] == old(core).active_leases_spec()[s] by {
+            assert(s != lease.slot_spec() as int);
+        }
+        assert(backend_state_preserved(old(core), core, write_footprint(None)));
+    }
     let source = slab.mr.slot_slice((frame.0 - slab.first_frame.0) as usize);
     proof {
         lemma_core_wf_facts(core);
@@ -846,6 +936,14 @@ pub fn push_host_frame_to_peer<T: ByteTransport>(
     if version.origin_node != meta.version.origin_node || version.seq != meta.version.seq
         || source.len() != cap.len() {
         core.release_local_lease(lease, share, Ticket::NONE, Tracked(instance))?;
+        proof {
+            assert forall|s: int| 0 <= s < old(core).active_leases_spec().len()
+                && (#[trigger] old(core).active_leases_spec()[s] matches Some(l) && l.internal)
+                implies core.active_leases_spec()[s] == old(core).active_leases_spec()[s] by {
+                assert(s != lease.slot_spec() as int);
+                assert(leased.active_leases_spec()[s] == old(core).active_leases_spec()[s]);
+            }
+        }
         let tracked returned = Statement {
             submitted: ledger.submitted,
             knows: ledger.knows,
@@ -941,6 +1039,24 @@ pub fn push_host_frame_to_peer<T: ByteTransport>(
         }
         core.release_local_lease(lease, Tracked(returned_share), Ticket::NONE, Tracked(instance))?;
     }
+    proof {
+        assert forall|s: int| 0 <= s < old(core).active_leases_spec().len()
+            && (#[trigger] old(core).active_leases_spec()[s] matches Some(l) && l.internal)
+            implies core.active_leases_spec()[s] == old(core).active_leases_spec()[s] by {
+            assert(s != lease.slot_spec() as int);
+            assert(leased.active_leases_spec()[s] == old(core).active_leases_spec()[s]);
+        }
+        vstd::imap_lib::lemma_submap_of_trans(
+            old(core).ledger_spec()@.submitted.map(),
+            leased.ledger_spec()@.submitted.map(),
+            core.ledger_spec()@.submitted.map(),
+        );
+        assert(old(core).ledger_spec()@.knows.set().subset_of(core.ledger_spec()@.knows.set()));
+        assert(old(core).ledger_spec()@.succeeded.dom().subset_of(core.ledger_spec()@.succeeded.dom()));
+        assert(core.frames_spec().preserves_initializing(&old(core).frames_spec(), None));
+        assert(core.frames_spec().preserves_fenced_leases(&old(core).frames_spec()));
+        assert(backend_state_preserved(old(core), core, write_footprint(None)));
+    }
     let tracked statement_out = Statement {
         submitted: ledger.submitted,
         knows: ledger.knows,
@@ -953,8 +1069,10 @@ pub fn push_host_frame_to_peer<T: ByteTransport>(
             // keeps it sealed unless its visibility read also succeeds.
             let _ = returned;
             if let CoreError::Backend { kind: crate::spec::BACKEND_RDMA, code: 10 } = e {
-                if cq.in_flight_count() == 0 {
-                    recover_write_qp(core, channel, qp, cq, reconnect_psn, Tracked(instance))?;
+                if let Some(psn) = reconnect_psn {
+                    if cq.in_flight_count() == 0 {
+                        recover_write_qp(core, channel, qp, cq, psn, Tracked(instance))?;
+                    }
                 }
             }
             Err(e)
@@ -1067,6 +1185,7 @@ pub fn try_revoke_write_grant_cooperatively<T: ByteTransport>(
         old(window).pd_id() == qp.pd_id(),
         old(window).node() == qp.source().node(),
     ensures
+        backend_state_preserved(old(core), final(core), write_footprint(Some(grant.write_handle.frame))),
         final(core).well_formed(),
         final(core).all_versions_bound(),
         final(channel).same_session(*old(channel)),
@@ -1078,6 +1197,7 @@ pub fn try_revoke_write_grant_cooperatively<T: ByteTransport>(
         committed || final(core).frames_spec().meta(grant.write_handle.frame).state
             == crate::frame::STATE_EMPTY),
 {
+    proof { lemma_backend_state_refl(old(core), write_footprint(Some(grant.write_handle.frame))); }
     if send_push_control(
         core,
         channel,
@@ -1090,6 +1210,7 @@ pub fn try_revoke_write_grant_cooperatively<T: ByteTransport>(
     while remaining > 0
         invariant
             *core == *old(core),
+            backend_state_preserved(old(core), core, write_footprint(Some(grant.write_handle.frame))),
             core.well_formed(),
             core.all_versions_bound(),
             grant.valid(core),
@@ -1182,6 +1303,54 @@ pub fn try_revoke_write_grant_cooperatively<T: ByteTransport>(
     Ok(None)
 }
 
+/// Revoke a write window even when the peer is unreachable. The frame remains
+/// checked out. Reconnecting the QP is a separate operation.
+pub fn quarantine_write_grant<'a>(
+    grant: &mut ActiveWriteGrant,
+    window: &mut Option<rdma::MemoryWindow<'a>>,
+    qp: &mut rdma::QueuePair<'a>,
+    cq: &rdma::CompletionQueue<'a>,
+) -> (r: Result<(), CoreError>)
+    requires
+        cq.id() == old(qp).cq_id(),
+        cq.observer() == old(qp).source().node(),
+        cq.in_flight().is_empty(),
+        !old(grant).quarantined,
+        *old(window) matches Some(w) && w.consistent() && w.state() is Bound
+            && w.state()->Bound_access == rdma::RemoteAccess::ReadWrite
+            && w.state()->Bound_qp_id == old(qp).id()
+            && w.state()->Bound_slot == old(grant).write_handle.slot@
+            && w.node() == old(qp).source().node(),
+    ensures
+        final(grant).write_handle == old(grant).write_handle,
+        final(grant).grant_tag == old(grant).grant_tag,
+        final(grant).mw_slot == old(grant).mw_slot,
+        final(grant).request_id == old(grant).request_id,
+        final(grant).key == old(grant).key,
+        final(grant).version == old(grant).version,
+        final(grant).frame_size == old(grant).frame_size,
+        final(qp).source() == old(qp).source(),
+        final(qp).pd_id() == old(qp).pd_id(),
+        final(qp).peer() == old(qp).peer(),
+        r.is_ok() ==> final(grant).quarantined && *final(window) is None
+            && final(qp).state() is Reset,
+        r.is_err() ==> !final(grant).quarantined && *final(window) == *old(window),
+{
+    rdma::modify_queue_pair_error(qp).map_err(rdma_error)?;
+    let reset = rdma::reset_queue_pair(qp, cq).map_err(rdma_error)?;
+    let Some(bound) = window.take() else {
+        return Err(CoreError::InvalidArgument);
+    };
+    match rdma::dealloc_window_on_reset_qp(bound, Tracked(reset.borrow()), Tracked(None)) {
+        Ok(_) => grant.quarantined = true,
+        Err((e, bound, _)) => {
+            *window = Some(bound);
+            return Err(rdma_error(e));
+        },
+    }
+    Ok(())
+}
+
 /// Reset the bound QP, destroy the write MW, and reconnect using endpoints
 /// already exchanged with the peer. The initializing frame stays checked out.
 pub fn revoke_write_grant_unilateral<'a>(
@@ -1226,18 +1395,7 @@ pub fn revoke_write_grant_unilateral<'a>(
             == rdma::WindowState::Unbound && w.pd_id() == pd.id() && w.node() == pd.node()),
         !final(grant).quarantined ==> *final(window) == *old(window),
 {
-    rdma::modify_queue_pair_error(qp).map_err(rdma_error)?;
-    let reset = rdma::reset_queue_pair(qp, cq).map_err(rdma_error)?;
-    let Some(bound) = window.take() else {
-        return Err(CoreError::InvalidArgument);
-    };
-    match rdma::dealloc_window_on_reset_qp(bound, Tracked(reset.borrow()), Tracked(None)) {
-        Ok(_) => grant.quarantined = true,
-        Err((e, bound, _)) => {
-            *window = Some(bound);
-            return Err(rdma_error(e));
-        },
-    }
+    quarantine_write_grant(grant, window, qp, cq)?;
     rdma::reconnect_rc(qp, psn, peer).map_err(rdma_error)?;
     *window = Some(rdma::alloc_window(pd, Tracked(window_name)).map_err(rdma_error)?);
     Ok(())
@@ -1301,6 +1459,7 @@ pub fn revoke_write_grant_cooperative_first<'a, T: ByteTransport>(
             qp,
         ).source().node() && w.pd_id() == old(qp).pd_id(),
     ensures
+        backend_state_preserved(old(core), final(core), write_footprint(Some(old(grant).write_handle.frame))),
         final(core).well_formed(),
         final(core).all_versions_bound(),
         final(channel).same_session(*old(channel)),

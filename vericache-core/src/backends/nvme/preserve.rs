@@ -1,3 +1,5 @@
+#[cfg(verus_only)]
+use crate::backends::backend_state_preserved;
 use super::*;
 
 verus! {
@@ -168,7 +170,7 @@ pub(crate) proof fn lemma_core_transition_preserves_nvme(
     requires
         before.well_formed(),
         after.well_formed(),
-        core_transition(before, after, fp),
+        core_transition(before, after, fp) || backend_state_preserved(before, after, fp),
         nvme.well_formed(before),
         !fp.touched_timelines.contains(nvme.timeline),
         nvme.pending_untouched(before, fp),
@@ -187,6 +189,7 @@ pub(crate) proof fn lemma_core_transition_preserves_nvme(
     reveal(core_transition);
     lemma_core_wf_facts(before);
     lemma_core_wf_facts(after);
+    reveal(CacheCore::well_formed);
     lemma_slab_bound_same_layout(
         before,
         after,

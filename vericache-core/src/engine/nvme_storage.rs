@@ -1,3 +1,5 @@
+#[cfg(verus_only)]
+use crate::backends::backend_state_preserved;
 #[cfg(all(feature = "nvme", verus_only))]
 use crate::backends::nvme::lemma_core_transition_preserves_nvme;
 #[cfg(feature = "nvme")]
@@ -89,7 +91,7 @@ pub(super) proof fn lemma_preserve_nvme(
     requires
         before.well_formed(),
         after.well_formed(),
-        core_transition(before, after, fp),
+        core_transition(before, after, fp) || backend_state_preserved(before, after, fp),
         nvme_well_formed(nvme, before),
         nvme_untouched(nvme, before, fp),
     ensures

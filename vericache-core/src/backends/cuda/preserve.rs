@@ -1,3 +1,5 @@
+#[cfg(verus_only)]
+use crate::backends::backend_state_preserved;
 use super::*;
 use timeline::{event_ring_valid, CudaTimeline};
 use transfer::cuda::CudaStream;
@@ -617,7 +619,7 @@ pub(crate) proof fn lemma_core_transition_preserves_idle_cuda<'a>(
     requires
         before.well_formed(),
         after.well_formed(),
-        core_transition(before, after, fp),
+        core_transition(before, after, fp) || backend_state_preserved(before, after, fp),
         cuda.well_formed(before),
         !fp.touched_timelines.contains(cuda.timeline.timeline_id),
         cuda.active_gpu_puts@.len() == 0,

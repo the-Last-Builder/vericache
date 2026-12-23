@@ -12,7 +12,7 @@ use super::nvme_storage::{
 };
 use super::{is_caller_device_timeline, GpuLease, HostLease, NvmeStorage};
 #[cfg(verus_only)]
-use crate::backends::device::device_puts_untouched;
+use crate::backends::{backend_state_preserved, device::device_puts_untouched};
 #[cfg(verus_only)]
 use crate::backends::host::lemma_core_transition_preserves_host;
 use crate::backends::host::HostBackend;
@@ -24,7 +24,9 @@ use crate::backends::rdma::peer::{
     FetchBatchPulls, FetchOutcome, PeerMessage, PeerProgress, PeerSession, PendingInboundGrant,
     ServeOutcome,
 };
-use crate::backends::rdma::protocol::{ControlPayload, ReadGrantMeta, ReadReleaseMeta};
+use crate::backends::rdma::protocol::{ControlPayload, ReadGrantMeta, ReadReleaseMeta, VeriCacheAttachment};
+use crate::backends::rdma::push::{self, ActiveWriteGrant, WriteRevocation};
+use crate::backends::rdma::RegisteredSlab;
 use crate::backends::rdma::pull::PullTarget;
 use crate::backends::rdma::rdma_error;
 #[cfg(verus_only)]
@@ -55,8 +57,8 @@ use transfer::domain::{EventSource, NodeId};
 use transfer::nvme::DIRECT_IO_ALIGNMENT;
 use transfer::rdma;
 #[cfg(verus_only)]
-use transfer::transport::GrantKind;
-use transfer::transport::{ByteTransport, ChannelError, GrantTag, Statement};
+use transfer::transport::{attachment_frontier, slot_matches, ChannelAttachment, GrantKind};
+use transfer::transport::{ByteTransport, Channel, ChannelError, EndpointOrFrame, GrantTag, Received, ReceivedFrame, Statement};
 #[cfg(verus_only)]
 use transfer_core::memory::RdmaRegisterableSlab;
 #[cfg(verus_only)]
@@ -3153,6 +3155,627 @@ impl<'a, T: ByteTransport, D: DeviceBackend<'a>> DistributedEngine<'a, T, D> {
             return Err(CoreError::InvalidArgument);
         }
         Ok(self.peers[peer_idx].take_push_message(&self.core))
+    }
+
+    // The WRITE QP and CQ are separate from the timeline used by peer READs.
+    pub closed spec fn write_channel_matches(
+        &self,
+        peer_idx: usize,
+        channel: &Channel<T, VeriCacheAttachment>,
+    ) -> bool {
+        &&& peer_idx < self.peers@.len()
+        &&& channel.local() == self.core.node()
+        &&& channel.id() == self.core.instance_id()
+        &&& channel.peer() == self.peers@[peer_idx as int].rdma.peer_node
+    }
+
+    pub closed spec fn write_queue_matches(
+        &self,
+        peer_idx: usize,
+        qp: &rdma::QueuePair,
+        cq: &rdma::CompletionQueue,
+    ) -> bool {
+        &&& peer_idx < self.peers@.len()
+        &&& qp.peer() == self.peers@[peer_idx as int].rdma.peer_node
+        &&& qp.source().node() == self.core.node()
+        &&& qp.source().id() == self.core.instance_id()
+        &&& qp.source().well_formed()
+        &&& qp.source().source().is_rdma_qp()
+        &&& qp.can_post(*cq, 0)
+        &&& cq.in_flight().is_empty()
+    }
+
+    pub closed spec fn write_commit_ready(&self, frame: Option<FrameId>) -> bool {
+        &&& (self.device.spec_ref() matches Some(d) ==> d.active_put_count_spec() == 0)
+        &&& nvme_untouched(&self.nvme, &self.core, push::write_footprint(frame))
+    }
+
+    fn restore_after_write_step(
+        &mut self,
+        Ghost(before): Ghost<CacheCore>,
+        Ghost(frame): Ghost<Option<FrameId>>,
+        Tracked(instance): Tracked<&TransferInstance>,
+    )
+        requires
+            before.well_formed(),
+            old(self).core.well_formed(),
+            old(self).core.all_versions_bound(),
+            instance.id() == before.instance_id(),
+            backend_state_preserved(&before, &old(self).core, push::write_footprint(frame)),
+            old(self).host.well_formed(&before),
+            old(self).host_ctx.ready(before.instance_id(), before.node()),
+            old(self).host_ctx.source@.source() != old(self).host.ctx.source@.source(),
+            Self::device_attachment_valid(
+                &before,
+                old(self).host,
+                &old(self).device,
+                old(self).pending_device_bindings@,
+            ),
+            old(self).device.spec_ref() matches Some(d) ==> d.active_put_count_spec() == 0,
+            nvme_compatible(&old(self).nvme, &before, old(self).host, old(self).device.spec_ref()),
+            nvme_untouched(&old(self).nvme, &before, push::write_footprint(frame)),
+            forall|i: int|
+                0 <= i < old(self).peers@.len() ==> peer_session_compatible(
+                    &before,
+                    old(self).host,
+                    &old(self).device,
+                    &old(self).nvme,
+                    &old(self).peers@[i],
+                ),
+            peers_pairwise_disjoint(old(self).peers@),
+        ensures
+            final(self).well_formed(),
+            *final(self) == *old(self),
+    {
+        hide(CacheCore::well_formed);
+        let ghost fp = push::write_footprint(frame);
+        proof {
+            reveal(core_transition);
+            self.host.ctx.source.borrow().lemma_all_future_unsubmitted(
+                instance,
+                &self.core.borrow_ledger().submitted,
+            );
+            self.host_ctx.source.borrow().lemma_all_future_unsubmitted(
+                instance,
+                &self.core.borrow_ledger().submitted,
+            );
+            lemma_core_transition_preserves_host(&before, &self.core, fp, self.host);
+            lemma_preserve_nvme(&before, &self.core, fp, &self.nvme);
+            assert forall|i: int| 0 <= i < self.peers@.len() implies peer_session_compatible(
+                &self.core,
+                self.host,
+                &self.device,
+                &self.nvme,
+                &self.peers@[i],
+            ) by {
+                assert(peer_session_compatible(
+                    &before,
+                    self.host,
+                    &self.device,
+                    &self.nvme,
+                    &self.peers@[i],
+                ));
+                lemma_core_transition_preserves_peer_session(
+                    &before,
+                    &self.core,
+                    fp,
+                    &self.peers@[i],
+                );
+            }
+        }
+        if let Some(device) = self.device.as_ref() {
+            proof {
+                device.lemma_device_layout(&before);
+            }
+            device.stream().lemma_source_fresh(
+                Tracked(instance),
+                Tracked(&self.core.borrow_ledger().submitted),
+            );
+            proof {
+                device.preserve_idle_across_core_transition(&before, &self.core, fp);
+            }
+        }
+    }
+
+    pub fn grant_write_to_peer(
+        &mut self,
+        peer_idx: usize,
+        channel: &mut Channel<T, VeriCacheAttachment>,
+        qp: &rdma::QueuePair,
+        cq: &mut rdma::CompletionQueue,
+        slab: &RegisteredSlab,
+        window: &mut rdma::MemoryWindow,
+        mw_slot: u32,
+        grant_tag: u64,
+        request_id: u64,
+        key: ObjectKey,
+        version: VersionId,
+        Tracked(instance): Tracked<&TransferInstance>,
+    ) -> (r: Result<ActiveWriteGrant, CoreError>)
+        requires
+            old(self).well_formed(),
+            old(self).write_channel_matches(peer_idx, old(channel)),
+            old(self).write_queue_matches(peer_idx, qp, old(cq)),
+            old(self).write_commit_ready(None),
+            instance.id() == old(self).core_spec().instance_id(),
+            !old(channel).sent().contains_key(grant_tag),
+            slab.well_formed(&old(self).core_spec(), qp.pd_id()),
+            slab.mr_spec().gpu_device_spec() is None,
+            slab.mr_spec().access().local_write,
+            old(window).state() == rdma::WindowState::Unbound,
+            old(window).node() == old(self).core_spec().node(),
+            old(window).pd_id() == qp.pd_id(),
+        ensures
+            final(self).well_formed(),
+            r matches Ok(g) ==> g.valid(&final(self).core_spec()),
+    {
+        proof {
+            reveal(DistributedEngine::write_channel_matches);
+            reveal(DistributedEngine::write_queue_matches);
+            reveal(DistributedEngine::write_commit_ready);
+        }
+        let ghost before = self.core;
+        let res = push::grant_write_to_peer(
+            &mut self.core,
+            channel,
+            qp,
+            cq,
+            slab,
+            window,
+            mw_slot,
+            grant_tag,
+            request_id,
+            key,
+            version,
+            Tracked(instance),
+        );
+        proof {
+            reveal(FrameTable::same_directory);
+            assert(self.core.all_versions_bound());
+        }
+        self.restore_after_write_step(Ghost(before), Ghost(None), Tracked(instance));
+        res
+    }
+
+    pub fn send_push_reject_to(
+        &mut self,
+        peer_idx: usize,
+        channel: &mut Channel<T, VeriCacheAttachment>,
+        request_id: u64,
+        Tracked(instance): Tracked<&TransferInstance>,
+    ) -> (r: Result<(), CoreError>)
+        requires
+            old(self).well_formed(),
+            old(self).write_channel_matches(peer_idx, old(channel)),
+            instance.id() == old(self).core_spec().instance_id(),
+        ensures
+            *final(self) == *old(self),
+            final(self).well_formed(),
+    {
+        proof {
+            reveal(DistributedEngine::write_channel_matches);
+        }
+        push::send_push_control(
+            &self.core,
+            channel,
+            ControlPayload::PushReject { request_id },
+            Tracked(instance),
+        )
+    }
+
+    pub fn complete_write_release_on_peer(
+        &mut self,
+        peer_idx: usize,
+        qp: &rdma::QueuePair,
+        cq: &mut rdma::CompletionQueue,
+        window: &mut rdma::MemoryWindow,
+        grant: &ActiveWriteGrant,
+        release: Received<VeriCacheAttachment>,
+        Tracked(instance): Tracked<&TransferInstance>,
+    ) -> (r: Result<Option<(FrameId, ObjectKey, VersionId)>, CoreError>)
+        requires
+            old(self).well_formed(),
+            old(self).write_queue_matches(peer_idx, qp, old(cq)),
+            old(self).write_commit_ready(Some(grant.write_handle.frame)),
+            grant.valid(&old(self).core_spec()),
+            !grant.quarantined,
+            instance.id() == old(self).core_spec().instance_id(),
+            old(window).consistent(),
+            old(window).state() is Bound,
+            old(window).state()->Bound_access == rdma::RemoteAccess::ReadWrite,
+            old(window).state()->Bound_share is None,
+            old(window).state()->Bound_qp_id == qp.id(),
+            old(window).state()->Bound_slot == grant.write_handle.slot@,
+            old(window).pd_id() == qp.pd_id(),
+            old(window).node() == qp.source().node(),
+            release.learned(instance.id(), old(self).core_spec().node()),
+            release.kind@ == Some(GrantKind::OwnedSlot { slot: grant.write_handle.slot@ }),
+            release.slot@ matches Some(tok) && slot_matches(
+                tok,
+                instance.id(),
+                grant.write_handle.slot@,
+                release.statement@.closure(),
+            ),
+            release.attachment@.valid(
+                instance.id(),
+                qp.peer(),
+                4,
+                release.tag,
+                release.user_bytes@,
+                release.kind@,
+                None,
+                attachment_frontier(release.share@, release.slot@),
+                release.statement@,
+            ),
+        ensures
+            final(self).well_formed(),
+            r matches Ok(Some((frame, key, version))) ==> frame == grant.write_handle.frame && key
+                == grant.key && version == grant.version,
+    {
+        proof {
+            reveal(DistributedEngine::write_queue_matches);
+            reveal(DistributedEngine::write_commit_ready);
+        }
+        let ghost before = self.core;
+        let res = push::complete_write_release(
+            &mut self.core,
+            grant,
+            qp,
+            cq,
+            window,
+            release,
+            Tracked(instance),
+        );
+        self.restore_after_write_step(
+            Ghost(before),
+            Ghost(Some(grant.write_handle.frame)),
+            Tracked(instance),
+        );
+        Ok(
+            if res? {
+                Some((grant.write_handle.frame, grant.key, grant.version))
+            } else {
+                None
+            },
+        )
+    }
+
+    pub fn abort_inbound_write_grant_on_peer(
+        &mut self,
+        peer_idx: usize,
+        channel: &mut Channel<T, VeriCacheAttachment>,
+        grant: Received<VeriCacheAttachment>,
+    ) -> (r: Result<(), CoreError>)
+        requires
+            old(self).well_formed(),
+            old(self).write_channel_matches(peer_idx, old(channel)),
+            grant.learned(old(channel).id(), old(channel).local()),
+            old(channel).received().contains_key(grant.tag),
+            old(channel).received()[grant.tag] is OwnedSlot,
+            grant.kind@ == Some(old(channel).received()[grant.tag]),
+            grant.slot@ matches Some(tok) && slot_matches(
+                tok,
+                old(channel).id(),
+                old(channel).received()[grant.tag]->OwnedSlot_slot,
+                grant.statement@.closure(),
+            ),
+            grant.attachment@.valid(
+                old(channel).id(),
+                old(channel).peer(),
+                3,
+                grant.tag,
+                grant.user_bytes@,
+                grant.kind@,
+                grant.capability,
+                attachment_frontier(grant.share@, grant.slot@),
+                grant.statement@,
+            ),
+        ensures
+            *final(self) == *old(self),
+            final(self).well_formed(),
+    {
+        push::abort_write_to_peer(channel, grant)
+    }
+
+    pub fn push_host_frame_to_peer(
+        &mut self,
+        peer_idx: usize,
+        channel: &mut Channel<T, VeriCacheAttachment>,
+        qp: &mut rdma::QueuePair,
+        cq: &mut rdma::CompletionQueue,
+        slab: &RegisteredSlab,
+        frame: FrameId,
+        grant: Received<VeriCacheAttachment>,
+        scratch: &rdma::MemoryRegionSlice,
+        reconnect_psn: Option<u32>,
+        Tracked(scratch_tok): Tracked<&mut SlotToken>,
+        Tracked(shares): Tracked<&mut ShareSource>,
+        Tracked(instance): Tracked<&TransferInstance>,
+    ) -> (r: Result<VersionId, CoreError>)
+        requires
+            old(self).well_formed(),
+            old(self).write_channel_matches(peer_idx, old(channel)),
+            old(self).write_queue_matches(peer_idx, old(qp), old(cq)),
+            old(self).write_commit_ready(None),
+            instance.id() == old(self).core_spec().instance_id(),
+            old(qp).effective_max_rd_atomic() > 0,
+            reconnect_psn matches Some(psn) ==> psn <= 0xffffff,
+            slab.well_formed(&old(self).core_spec(), old(qp).pd_id()),
+            slab.mr_spec().gpu_device_spec() is None,
+            slab.owns(frame),
+            grant.learned(instance.id(), old(self).core_spec().node()),
+            grant.capability matches Some(cap) && cap.well_formed() && cap.access()
+                == rdma::RemoteAccess::ReadWrite && cap.share() is None && cap.slot_ref().loc.node
+                == old(qp).peer() && cap.slot_ref().is_full() && cap.slot_ref().sub_len
+                <= rdma::MAX_RDMA_MSG_LEN,
+            old(channel).received().contains_key(grant.tag),
+            grant.kind@ == old(channel).received().get(grant.tag),
+            grant.kind@ == Some(GrantKind::OwnedSlot { slot: grant.capability->Some_0.slot_ref() }),
+            grant.slot@ matches Some(tok) && slot_matches(
+                tok,
+                instance.id(),
+                grant.capability->Some_0.slot_ref(),
+                grant.statement@.closure(),
+            ),
+            grant.attachment@.valid(
+                instance.id(),
+                old(qp).peer(),
+                3,
+                grant.tag,
+                grant.user_bytes@,
+                grant.kind@,
+                grant.capability,
+                attachment_frontier(grant.share@, grant.slot@),
+                grant.statement@,
+            ),
+            scratch.well_formed(),
+            scratch.registration().gpu_device_spec() is None,
+            scratch.registration().pd_id() == old(qp).pd_id(),
+            scratch.registration().instance_id() == instance.id(),
+            scratch.registration().access().local_write,
+            scratch.slot_ref().loc.node == old(self).core_spec().node(),
+            0 < scratch.slot_ref().sub_len <= grant.capability->Some_0.slot_ref().sub_len,
+            slot_is_owned(*old(scratch_tok), instance.id(), scratch.slot_ref().loc),
+            write_admitted(slot_frontier(*old(scratch_tok)), old(self).core_spec().citations()),
+            old(shares).well_formed(),
+            old(shares).id() == instance.id(),
+            old(shares).node() == old(self).core_spec().node(),
+        ensures
+            final(self).well_formed(),
+            slot_is_owned(*final(scratch_tok), instance.id(), scratch.slot_ref().loc),
+    {
+        proof {
+            reveal(DistributedEngine::write_channel_matches);
+            reveal(DistributedEngine::write_queue_matches);
+            reveal(DistributedEngine::write_commit_ready);
+        }
+        let ghost before = self.core;
+        let res = push::push_host_frame_to_peer(
+            &mut self.core,
+            channel,
+            qp,
+            cq,
+            slab,
+            frame,
+            grant,
+            scratch,
+            reconnect_psn,
+            Tracked(scratch_tok),
+            Tracked(shares),
+            Tracked(instance),
+        );
+        self.restore_after_write_step(Ghost(before), Ghost(None), Tracked(instance));
+        res
+    }
+
+    pub fn revoke_write_grant_cooperative_first_on_peer(
+        &mut self,
+        peer_idx: usize,
+        channel: &mut Channel<T, VeriCacheAttachment>,
+        grant: &mut ActiveWriteGrant,
+        window: &mut Option<rdma::MemoryWindow<'a>>,
+        qp: &mut rdma::QueuePair<'a>,
+        cq: &mut rdma::CompletionQueue<'a>,
+        pending: &mut Vec<ReceivedFrame<VeriCacheAttachment>>,
+        spin_budget: u32,
+        pd: &'a rdma::ProtectionDomain<'a>,
+        psn: u32,
+        peer: rdma::QueuePairEndpoint,
+        Tracked(window_name): Tracked<EventSourceToken>,
+        Tracked(instance): Tracked<&TransferInstance>,
+    ) -> (r: Result<WriteRevocation, CoreError>)
+        requires
+            old(self).well_formed(),
+            old(self).write_queue_matches(peer_idx, old(qp), old(cq)),
+            old(self).write_channel_matches(peer_idx, old(channel)),
+            old(self).write_commit_ready(Some(old(grant).write_handle.frame)),
+            old(self).core_spec().well_formed(),
+            old(self).core_spec().all_versions_bound(),
+            old(grant).valid(&old(self).core_spec()),
+            !old(grant).quarantined,
+            instance.id() == old(self).core_spec().instance_id(),
+            old(channel).id() == instance.id(),
+            old(channel).local() == old(self).core_spec().node(),
+            old(channel).peer() == old(qp).peer(),
+            old(channel).sent().contains_key(old(grant).grant_tag),
+            old(channel).sent()[old(grant).grant_tag] == (GrantKind::OwnedSlot {
+                slot: old(grant).write_handle.slot@,
+            }),
+            old(qp).can_post(*old(cq), 0),
+            old(cq).well_formed(),
+            old(qp).source().well_formed(),
+            old(qp).source().source().is_rdma_qp(),
+            old(cq).in_flight().is_empty(),
+            old(qp).source().id() == instance.id(),
+            old(qp).source().node() == old(self).core_spec().node(),
+            old(qp).source().node() != old(qp).peer(),
+            psn <= 0xffffff,
+            peer.node() == old(qp).peer(),
+            pd.id() == old(qp).pd_id(),
+            pd.node() == old(qp).source().node(),
+            window_name.source().is_rdma_qp(),
+            window_name.well_formed(),
+            window_name.node() == pd.node(),
+            *old(window) matches Some(w) && w.consistent() && w.state() is Bound
+                && w.state()->Bound_access == rdma::RemoteAccess::ReadWrite
+                && w.state()->Bound_share is None && w.state()->Bound_qp_id == old(qp).id()
+                && w.state()->Bound_slot == old(grant).write_handle.slot@ && w.node() == old(
+                qp,
+            ).source().node() && w.pd_id() == old(qp).pd_id(),
+        ensures
+            final(self).well_formed(),
+    {
+        proof {
+            reveal(DistributedEngine::write_queue_matches);
+            reveal(DistributedEngine::write_channel_matches);
+            reveal(DistributedEngine::write_commit_ready);
+        }
+        let ghost before = self.core;
+        let ghost frame = old(grant).write_handle.frame;
+        let res = push::revoke_write_grant_cooperative_first(
+            &mut self.core,
+            channel,
+            grant,
+            window,
+            qp,
+            cq,
+            pending,
+            spin_budget,
+            pd,
+            psn,
+            peer,
+            Tracked(window_name),
+            Tracked(instance),
+        );
+        self.restore_after_write_step(Ghost(before), Ghost(Some(frame)), Tracked(instance));
+        res
+    }
+
+    pub fn revoke_write_grant_unilateral_on_peer(
+        &mut self,
+        peer_idx: usize,
+        grant: &mut ActiveWriteGrant,
+        window: &mut Option<rdma::MemoryWindow<'a>>,
+        qp: &mut rdma::QueuePair<'a>,
+        cq: &rdma::CompletionQueue<'a>,
+        pd: &'a rdma::ProtectionDomain<'a>,
+        psn: u32,
+        peer: rdma::QueuePairEndpoint,
+        Tracked(window_name): Tracked<EventSourceToken>,
+    ) -> (r: Result<WriteRevocation, CoreError>)
+        requires
+            old(self).well_formed(),
+            old(self).write_queue_matches(peer_idx, old(qp), cq),
+            cq.id() == old(qp).cq_id(),
+            cq.observer() == old(qp).source().node(),
+            cq.in_flight().is_empty(),
+            old(qp).source().well_formed(),
+            old(qp).source().source().is_rdma_qp(),
+            old(qp).source().node() != old(qp).peer(),
+            psn <= 0xffffff,
+            peer.node() == old(qp).peer(),
+            pd.id() == old(qp).pd_id(),
+            pd.node() == old(qp).source().node(),
+            window_name.source().is_rdma_qp(),
+            window_name.well_formed(),
+            window_name.node() == pd.node(),
+            !old(grant).quarantined,
+            *old(window) matches Some(w) && w.consistent() && w.state() is Bound
+                && w.state()->Bound_access == rdma::RemoteAccess::ReadWrite
+                && w.state()->Bound_qp_id == old(qp).id() && w.state()->Bound_slot == old(
+                grant,
+            ).write_handle.slot@ && w.node() == old(qp).source().node(),
+        ensures
+            final(self).well_formed(),
+    {
+        proof {
+            reveal(DistributedEngine::write_queue_matches);
+            reveal(DistributedEngine::write_channel_matches);
+            reveal(DistributedEngine::write_commit_ready);
+        }
+        push::revoke_write_grant_unilateral(
+            grant,
+            window,
+            qp,
+            cq,
+            pd,
+            psn,
+            peer,
+            Tracked(window_name),
+        )?;
+        Ok(WriteRevocation::Quarantined)
+    }
+
+    /// Revoke the rkey independently of transport progress on the peer.
+    pub fn quarantine_write_grant_on_peer(
+        &mut self,
+        peer_idx: usize,
+        grant: &mut ActiveWriteGrant,
+        window: &mut Option<rdma::MemoryWindow<'a>>,
+        qp: &mut rdma::QueuePair<'a>,
+        cq: &rdma::CompletionQueue<'a>,
+    ) -> (r: Result<(), CoreError>)
+        requires
+            old(self).well_formed(),
+            old(self).write_queue_matches(peer_idx, old(qp), cq),
+            !old(grant).quarantined,
+            *old(window) matches Some(w) && w.consistent() && w.state() is Bound
+                && w.state()->Bound_access == rdma::RemoteAccess::ReadWrite
+                && w.state()->Bound_qp_id == old(qp).id() && w.state()->Bound_slot == old(
+                grant,
+            ).write_handle.slot@ && w.node() == old(qp).source().node(),
+        ensures
+            *final(self) == *old(self),
+            final(self).well_formed(),
+    {
+        proof {
+            reveal(DistributedEngine::write_queue_matches);
+        }
+        push::quarantine_write_grant(grant, window, qp, cq)
+    }
+
+    /// Poll the dedicated WRITE channel, including QP endpoints during reconnection.
+    pub fn take_peer_write_message_from(
+        &self,
+        peer_idx: usize,
+        channel: &mut Channel<T, VeriCacheAttachment>,
+        Tracked(instance): Tracked<&TransferInstance>,
+    ) -> (r: Result<Option<EndpointOrFrame<VeriCacheAttachment>>, CoreError>)
+        requires
+            self.well_formed(),
+            self.write_channel_matches(peer_idx, old(channel)),
+            instance.id() == self.core_spec().instance_id(),
+        ensures
+            final(channel).same_session(*old(channel)),
+            r matches Ok(Some(EndpointOrFrame::Frame(frame))) ==> Channel::frame_delivery(
+                *old(channel), *final(channel), frame,
+            ),
+            r matches Ok(Some(EndpointOrFrame::Endpoint(endpoint))) ==> endpoint.node() == old(channel).peer(),
+    {
+        proof { reveal(DistributedEngine::write_channel_matches); }
+        let _ = peer_idx;
+        channel.try_recv_endpoint_or_any(Tracked(instance)).map_err(|_| rdma_error(rdma::RdmaError(-1)))
+    }
+
+    pub fn send_write_control_to(
+        &mut self,
+        peer_idx: usize,
+        channel: &mut Channel<T, VeriCacheAttachment>,
+        payload: ControlPayload,
+        Tracked(instance): Tracked<&TransferInstance>,
+    ) -> (r: Result<(), CoreError>)
+        requires
+            old(self).well_formed(),
+            old(self).write_channel_matches(peer_idx, old(channel)),
+            instance.id() == old(self).core_spec().instance_id(),
+        ensures
+            *final(self) == *old(self),
+            final(self).well_formed(),
+    {
+        proof {
+            reveal(DistributedEngine::write_channel_matches);
+        }
+        push::send_push_control(&self.core, channel, payload, Tracked(instance))
     }
 
     pub fn poll_peer_progress(

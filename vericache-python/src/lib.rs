@@ -191,6 +191,25 @@ impl From<CacheStats> for VeriCachePathStatsC {
     }
 }
 
+#[repr(C)]
+pub struct VeriCacheWriteStatsC {
+    pub rdma_writes: u64,
+    pub rdma_write_grants: u64,
+    pub rdma_write_revokes_coop: u64,
+    pub rdma_write_revokes_unilateral: u64,
+}
+
+impl From<CacheStats> for VeriCacheWriteStatsC {
+    fn from(s: CacheStats) -> Self {
+        Self {
+            rdma_writes: s.rdma_writes,
+            rdma_write_grants: s.rdma_write_grants,
+            rdma_write_revokes_coop: s.rdma_write_revokes_coop,
+            rdma_write_revokes_unilateral: s.rdma_write_revokes_unilateral,
+        }
+    }
+}
+
 struct OwnedPeerSpec {
     peer_node_id: u64,
     tcp_addr: String,
@@ -351,6 +370,16 @@ enum LowCommand {
         key: ObjectKey,
         tier: TierKind,
         reply: Sender<Result<bool, String>>,
+    },
+    PushBatch {
+        keys: Vec<ObjectKey>,
+        peer_node_id: u64,
+        reply: Sender<Result<usize, String>>,
+    },
+    RevokeWrites {
+        peer_node_id: u64,
+        unilateral_only: bool,
+        reply: Sender<Result<(usize, usize), String>>,
     },
     Poll {
         drain: bool,
@@ -531,55 +560,58 @@ impl VeriCacheHandle {
 
 fn connect_peer_tcp(spec: &OwnedPeerSpec) -> Result<PeerLink<TcpTransport>, CacheError> {
     let deadline = Instant::now() + Duration::from_secs(180);
-    let stream = if spec.is_listener {
+    let listener = if spec.is_listener {
         let listener = TcpListener::bind(&spec.tcp_addr).map_err(|e| {
             CacheError::Init(format!("bind peer listener {} failed: {e}", spec.tcp_addr))
         })?;
         listener.set_nonblocking(true).map_err(|e| {
             CacheError::Init(format!("set_nonblocking on {} failed: {e}", spec.tcp_addr))
         })?;
-        loop {
-            match listener.accept() {
-                Ok((s, _)) => break s,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if Instant::now() >= deadline {
+        Some(listener)
+    } else {
+        None
+    };
+    let connect = || -> Result<TcpTransport, CacheError> {
+        let stream = if let Some(listener) = &listener {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => {
                         return Err(CacheError::Init(format!(
-                            "timed out accepting peer {} on {}",
+                            "accept peer {} on {} failed: {e}",
                             spec.peer_node_id, spec.tcp_addr
                         )));
                     }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(e) => {
-                    return Err(CacheError::Init(format!(
-                        "accept peer {} on {} failed: {e}",
-                        spec.peer_node_id, spec.tcp_addr
-                    )));
                 }
             }
-        }
-    } else {
-        loop {
-            match TcpStream::connect(&spec.tcp_addr) {
-                Ok(s) => break s,
-                Err(_) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(e) => {
-                    return Err(CacheError::Init(format!(
-                        "connect to peer {} at {} failed: {e}",
-                        spec.peer_node_id, spec.tcp_addr
-                    )));
+        } else {
+            loop {
+                match TcpStream::connect(&spec.tcp_addr) {
+                    Ok(stream) => break stream,
+                    Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                    Err(e) => {
+                        return Err(CacheError::Init(format!(
+                            "connect to peer {} at {} failed: {e}",
+                            spec.peer_node_id, spec.tcp_addr
+                        )));
+                    }
                 }
             }
-        }
+        };
+        TcpTransport::with_timeout(stream, Duration::from_secs(180))
+            .map_err(|e| CacheError::Init(format!("TcpTransport::with_timeout failed: {e}")))
     };
-    let transport = TcpTransport::with_timeout(stream, Duration::from_secs(180))
-        .map_err(|e| CacheError::Init(format!("TcpTransport::with_timeout failed: {e}")))?;
     Ok(PeerLink {
         peer_node_id: spec.peer_node_id,
-        transport,
+        transport: connect()?,
         psn_hint: spec.psn_hint,
+        write_transport: Some(connect()?),
     })
 }
 
@@ -1903,6 +1935,22 @@ fn worker_loop(
                             let _ = reply
                                 .send(cache.evict_from_tier(key, tier).map_err(|e| e.to_string()));
                         }
+                        LowCommand::PushBatch { keys, peer_node_id, reply } => {
+                            let result = cache.engine().find_peer_index(peer_node_id)
+                                .ok_or_else(|| format!("unknown peer node {peer_node_id}"))
+                                .and_then(|peer| cache.push_batch_to_peer(peer, &keys)
+                                    .map_err(|e| e.to_string()));
+                            stats_mirror.sync_from(cache.stats());
+                            let _ = reply.send(result);
+                        }
+                        LowCommand::RevokeWrites { peer_node_id, unilateral_only, reply } => {
+                            let result = cache.engine().find_peer_index(peer_node_id)
+                                .ok_or_else(|| format!("unknown peer node {peer_node_id}"))
+                                .and_then(|peer| cache.revoke_active_write_grants(peer, unilateral_only)
+                                    .map_err(|e| e.to_string()));
+                            stats_mirror.sync_from(cache.stats());
+                            let _ = reply.send(result);
+                        }
                         LowCommand::Poll { drain, reply } => {
                             let result = cache.poll();
                             if drain && result.is_ok() {
@@ -2995,6 +3043,115 @@ pub unsafe extern "C" fn vericache_stats(
 pub unsafe extern "C" fn vericache_path_stats(
     handle: *mut VeriCacheHandle,
     out_stats: *mut VeriCachePathStatsC,
+) -> i32 {
+    if handle.is_null() || out_stats.is_null() {
+        set_last_error("null handle or out_stats");
+        return -1;
+    }
+    let h = unsafe { &*handle };
+    unsafe { *out_stats = h.stats_mirror.snapshot().into() };
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vericache_push_batch_to_peer(
+    handle: *mut VeriCacheHandle,
+    keys4: *const u64,
+    count: usize,
+    peer_node_id: u64,
+    pushed_out: *mut usize,
+) -> i32 {
+    if handle.is_null()
+        || pushed_out.is_null()
+        || (count != 0 && keys4.is_null())
+        || count > isize::MAX as usize / (4 * size_of::<u64>())
+    {
+        set_last_error("invalid push batch arguments");
+        return -1;
+    }
+    unsafe { *pushed_out = 0 };
+    if count == 0 {
+        return 0;
+    }
+    let keys = unsafe { read_keys(keys4, count) };
+    let h = unsafe { &*handle };
+    let (reply, result) = mpsc::channel();
+    match write_worker_reply(
+        h.send_low(LowCommand::PushBatch {
+            keys,
+            peer_node_id,
+            reply,
+        }),
+        result,
+    ) {
+        Ok(pushed) => {
+            unsafe { *pushed_out = pushed };
+            0
+        }
+        Err(code) => code,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vericache_revoke_peer_writes(
+    handle: *mut VeriCacheHandle,
+    peer_node_id: u64,
+    unilateral_only: u8,
+    coop_out: *mut usize,
+    unilateral_out: *mut usize,
+) -> i32 {
+    if handle.is_null() || coop_out.is_null() || unilateral_out.is_null() {
+        set_last_error("null handle or revocation output");
+        return -1;
+    }
+    unsafe {
+        *coop_out = 0;
+        *unilateral_out = 0;
+    }
+    let h = unsafe { &*handle };
+    let (reply, result) = mpsc::channel();
+    let queued = h.send_low(LowCommand::RevokeWrites {
+        peer_node_id,
+        unilateral_only: unilateral_only != 0,
+        reply,
+    });
+    match write_worker_reply(queued, result) {
+        Ok((cooperative, unilateral)) => {
+            unsafe {
+                *coop_out = cooperative;
+                *unilateral_out = unilateral;
+            }
+            0
+        }
+        Err(code) => code,
+    }
+}
+
+fn write_worker_reply<T>(
+    queued: Result<(), ()>,
+    result: mpsc::Receiver<Result<T, String>>,
+) -> Result<T, i32> {
+    if queued.is_err() {
+        set_last_error("worker channel closed");
+        return Err(-3);
+    }
+    match result.recv() {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => {
+            set_last_error(error);
+            Err(-4)
+        }
+        Err(_) => {
+            set_last_error("worker reply channel closed");
+            Err(-3)
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vericache_write_stats(
+    handle: *mut VeriCacheHandle,
+    out_stats: *mut VeriCacheWriteStatsC,
 ) -> i32 {
     if handle.is_null() || out_stats.is_null() {
         set_last_error("null handle or out_stats");
