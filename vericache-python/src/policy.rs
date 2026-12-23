@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Composable, unverified placement/eviction/routing policy traits.
 //!
 //! VeriCache separates **unverified policy** (heuristic hints on what to evict,
@@ -6,8 +8,9 @@
 //! safety, lease/RDMA MW fencing, and `VersionBinding` value integrity even if a
 //! policy suggests an invalid, stale, or actively-leased `FrameId`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
+use std::sync::{Arc, Mutex, RwLock};
 use vericache_core::spec::{FrameId, ObjectKey, TierKind};
 
 /// Consumer or producer memory domain at the API boundary (not a storage tier).
@@ -613,6 +616,275 @@ impl PeerRoutingPolicy for ConsistentHashPeers {
     }
 }
 
+const KEY_MIRROR_SHARDS: usize = 64;
+const MAX_EVICTED_KEYS: usize = 65_536;
+const TIER_BIT_GPU: u8 = 1 << 0;
+const TIER_BIT_DRAM: u8 = 1 << 1;
+const TIER_BIT_NVME: u8 = 1 << 2;
+
+#[inline]
+fn tier_to_idx(tier: TierKind) -> Option<u8> {
+    match tier {
+        TierKind::GpuVram => Some(0),
+        TierKind::HostDram => Some(1),
+        TierKind::LocalNvme => Some(2),
+        _ => None,
+    }
+}
+
+#[inline]
+fn tier_to_bit(tier: TierKind) -> u8 {
+    match tier {
+        TierKind::GpuVram => TIER_BIT_GPU,
+        TierKind::HostDram => TIER_BIT_DRAM,
+        TierKind::LocalNvme => TIER_BIT_NVME,
+        _ => 0,
+    }
+}
+
+#[inline]
+fn mask_to_loc(mask: u8) -> u8 {
+    if (mask & TIER_BIT_GPU) != 0 {
+        1
+    } else if (mask & TIER_BIT_DRAM) != 0 {
+        2
+    } else if (mask & TIER_BIT_NVME) != 0 {
+        3
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn key_shard(key: ObjectKey) -> usize {
+    let h = key.0[0] ^ key.0[1].rotate_left(17) ^ key.0[2].rotate_right(13) ^ key.0[3];
+    (h as usize) & (KEY_MIRROR_SHARDS - 1)
+}
+
+/// Sharded local-tier presence map and bounded queue of evicted keys.
+/// Callers can query local presence and drain evictions directly from the mirror.
+pub(crate) struct LocalKeyMirror {
+    shards: Box<[RwLock<HashMap<ObjectKey, u8>>]>,
+    evicted: Mutex<VecDeque<ObjectKey>>,
+}
+
+impl LocalKeyMirror {
+    pub(crate) fn new() -> Self {
+        let mut v = Vec::with_capacity(KEY_MIRROR_SHARDS);
+        for _ in 0..KEY_MIRROR_SHARDS {
+            v.push(RwLock::new(HashMap::new()));
+        }
+        Self {
+            shards: v.into_boxed_slice(),
+            evicted: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn insert(&self, tier: TierKind, key: ObjectKey) {
+        let bit = tier_to_bit(tier);
+        if bit == 0 {
+            return;
+        }
+        let mut guard = self.shards[key_shard(key)]
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard.entry(key).or_insert(0) |= bit;
+    }
+
+    fn remove(&self, tier: TierKind, key: ObjectKey) {
+        let bit = tier_to_bit(tier);
+        if bit == 0 {
+            return;
+        }
+        let became_empty = {
+            let mut guard = self.shards[key_shard(key)]
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(mask) = guard.get_mut(&key) {
+                let old = *mask;
+                *mask &= !bit;
+                if *mask == 0 {
+                    guard.remove(&key);
+                    old != 0
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if became_empty {
+            let mut ev = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
+            if ev.len() >= MAX_EVICTED_KEYS {
+                ev.pop_front();
+            }
+            ev.push_back(key);
+        }
+    }
+
+    #[inline]
+    fn lookup_loc(&self, key: ObjectKey) -> u8 {
+        let guard = self.shards[key_shard(key)]
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(&key).copied().map(mask_to_loc).unwrap_or(0)
+    }
+
+    pub(crate) fn contains_batch_i32(&self, keys: &[ObjectKey], out: &mut [i32]) {
+        for (i, &k) in keys.iter().enumerate() {
+            out[i] = self.lookup_loc(k) as i32;
+        }
+    }
+
+    pub(crate) fn contains_batch_u8(&self, keys: &[ObjectKey], out: &mut [u8]) {
+        for (i, &k) in keys.iter().enumerate() {
+            out[i] = self.lookup_loc(k);
+        }
+    }
+
+    /// Drain up to `max_keys` evicted keys (still absent from all local tiers) as raw
+    /// 32-byte little-endian `<4Q` records into `out_buf`.
+    pub(crate) fn take_evicted(&self, out_buf: &mut [u8], max_keys: usize) -> usize {
+        let cap = max_keys.min(out_buf.len() / 32);
+        if cap == 0 {
+            return 0;
+        }
+        let mut written = 0usize;
+        let mut seen: HashSet<ObjectKey> = HashSet::new();
+        let mut batch: Vec<ObjectKey> = Vec::with_capacity(cap.min(1024));
+        while written < cap {
+            batch.clear();
+            {
+                let mut ev = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
+                let want = (cap - written).min(1024);
+                for _ in 0..want {
+                    if let Some(k) = ev.pop_front() {
+                        batch.push(k);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            // Check shard presence AFTER releasing `evicted` lock (strict lock order).
+            // Filters out keys that were demoted to another tier or re-inserted since eviction.
+            for &k in &batch {
+                if written >= cap {
+                    break;
+                }
+                if !seen.insert(k) {
+                    continue;
+                }
+                if self.lookup_loc(k) == 0 {
+                    let base = written * 32;
+                    for w in 0..4 {
+                        let le = k.0[w].to_le_bytes();
+                        out_buf[base + w * 8..base + (w + 1) * 8].copy_from_slice(&le);
+                    }
+                    written += 1;
+                }
+            }
+        }
+        written
+    }
+}
+
+/// `EvictionPolicy` wrapper around `LruEviction` that keeps `LocalKeyMirror` synchronized
+/// with current local frames.
+pub(crate) struct MirroredLruEviction {
+    inner: LruEviction,
+    mirror: Arc<LocalKeyMirror>,
+    /// Worker-local `(tier_idx, ObjectKey) -> latest FrameId` so removing/popping a stale
+    /// frame never clears the mirror bit of a newer frame for the same `(tier, key)`.
+    key_frames: HashMap<(u8, ObjectKey), u32>,
+}
+
+impl MirroredLruEviction {
+    fn new(mirror: Arc<LocalKeyMirror>) -> Self {
+        Self {
+            inner: LruEviction::new(),
+            mirror,
+            key_frames: HashMap::new(),
+        }
+    }
+
+    fn clear_if_current(&mut self, tier: TierKind, key: ObjectKey, frame: FrameId) {
+        let Some(tidx) = tier_to_idx(tier) else {
+            return;
+        };
+        if self.key_frames.get(&(tidx, key)) == Some(&frame.0) {
+            self.key_frames.remove(&(tidx, key));
+            self.mirror.remove(tier, key);
+        }
+    }
+}
+
+impl EvictionPolicy for MirroredLruEviction {
+    fn on_insert(&mut self, tier: TierKind, key: ObjectKey, frame: FrameId) {
+        self.inner.on_insert(tier, key, frame);
+        if let Some(tidx) = tier_to_idx(tier) {
+            self.key_frames.insert((tidx, key), frame.0);
+            self.mirror.insert(tier, key);
+        }
+    }
+
+    fn on_insert_cold(&mut self, tier: TierKind, key: ObjectKey, frame: FrameId) {
+        self.inner.on_insert_cold(tier, key, frame);
+        if let Some(tidx) = tier_to_idx(tier) {
+            self.key_frames.insert((tidx, key), frame.0);
+            self.mirror.insert(tier, key);
+        }
+    }
+
+    fn on_access(&mut self, tier: TierKind, key: ObjectKey, frame: FrameId) {
+        self.inner.on_access(tier, key, frame);
+    }
+
+    fn on_remove(&mut self, tier: TierKind, key: ObjectKey, frame: FrameId) {
+        self.inner.on_remove(tier, key, frame);
+        self.clear_if_current(tier, key, frame);
+    }
+
+    fn on_insert_transient(&mut self, tier: TierKind, key: ObjectKey, frame: FrameId) {
+        self.inner.on_insert(tier, key, frame);
+    }
+
+    fn on_remove_transient(&mut self, tier: TierKind, key: ObjectKey, frame: FrameId) {
+        self.inner.on_remove(tier, key, frame);
+    }
+
+    fn select_victim(&mut self, tier: TierKind) -> Option<(ObjectKey, FrameId)> {
+        // Do NOT clear `LocalKeyMirror` here: `kick_async_spills` and `ensure_tier_space`
+        // call `select_victim` BEFORE the frame finishes spilling/demoting to a colder tier.
+        // Every eviction path in `VeriCache` calls `on_insert(colder_tier)` before
+        // `on_remove(hotter_tier)`, so clearing strictly in `on_remove` guarantees zero
+        // transient misses and zero premature eviction notifications during spills/demotions.
+        self.inner.select_victim(tier)
+    }
+}
+
+/// Policy bundle used by the Python serving worker.
+pub(crate) fn serving_policy(
+    key_mirror: Arc<LocalKeyMirror>,
+    has_nvme: bool,
+    dram_frames: usize,
+) -> PolicySet<MirroredLruEviction, CascadeTiering, ProbeAllPeers> {
+    let tiering = if has_nvme && dram_frames >= 64 {
+        let high_water = (dram_frames / 16).clamp(16, 4096);
+        let max_inflight = (high_water / 4).clamp(4, 64);
+        CascadeTiering::serving_dram_first(high_water, max_inflight)
+    } else {
+        CascadeTiering::serving_dram_first(0, 0)
+    };
+    PolicySet {
+        eviction: MirroredLruEviction::new(key_mirror),
+        tiering,
+        routing: ProbeAllPeers,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,5 +930,110 @@ mod tests {
         assert!(!filter.record_hit_and_should_promote(key(5)));
         // key(2) is still in `previous`, so 2nd hit promotes!
         assert!(filter.record_hit_and_should_promote(key(2)));
+    }
+
+    #[test]
+    fn mirrored_lru_transient_frames_do_not_advertise_or_unregister_keys() {
+        let mirror = Arc::new(LocalKeyMirror::new());
+        let mut policy = MirroredLruEviction::new(Arc::clone(&mirror));
+        let remote = ObjectKey([1, 0, 0, 0]);
+        let donor = ObjectKey([2, 0, 0, 0]);
+        let mut evicted = [0u8; 64];
+        let host = TierKind::HostDram;
+
+        policy.on_insert_transient(host, remote, FrameId(1));
+        policy.on_access(host, remote, FrameId(1));
+        assert_eq!(mirror.lookup_loc(remote), 0);
+        assert_eq!(policy.select_victim(host), Some((remote, FrameId(1))));
+        policy.on_remove_transient(host, remote, FrameId(1));
+        assert!(policy.key_frames.is_empty());
+        assert_eq!(mirror.take_evicted(&mut evicted, 2), 0);
+
+        policy.on_insert(TierKind::LocalNvme, donor, FrameId(10));
+        policy.on_insert_transient(host, donor, FrameId(2));
+        policy.on_access(host, donor, FrameId(2));
+        assert_eq!(mirror.lookup_loc(donor), 3);
+        policy.on_remove_transient(host, donor, FrameId(2));
+        assert_eq!(mirror.lookup_loc(donor), 3);
+        assert_eq!(mirror.take_evicted(&mut evicted, 2), 0);
+
+        policy.on_insert_transient(host, donor, FrameId(3));
+        policy.on_insert(host, donor, FrameId(3));
+        assert_eq!(mirror.lookup_loc(donor), 2);
+        assert_eq!(mirror.take_evicted(&mut evicted, 2), 0);
+    }
+
+    #[test]
+    fn mirrored_lru_tracks_tiers_evictions_and_filters_demoted_keys() {
+        let mirror = Arc::new(LocalKeyMirror::new());
+        let mut policy = MirroredLruEviction::new(Arc::clone(&mirror));
+        let k1 = ObjectKey([1, 2, 3, 4]);
+        let k2 = ObjectKey([10, 20, 30, 40]);
+        let k3 = ObjectKey([100, 200, 300, 400]);
+
+        // Insert k1 on DRAM (FrameId 1), then GPU (FrameId 10) -> GPU takes priority
+        policy.on_insert(TierKind::HostDram, k1, FrameId(1));
+        assert_eq!(mirror.lookup_loc(k1), 2);
+        policy.on_insert(TierKind::GpuVram, k1, FrameId(10));
+        assert_eq!(mirror.lookup_loc(k1), 1);
+
+        // Overwrite k1 on DRAM with FrameId(11); removing stale FrameId(1) must NOT clear DRAM bit
+        policy.on_insert(TierKind::HostDram, k1, FrameId(11));
+        policy.on_remove(TierKind::HostDram, k1, FrameId(1));
+        assert_eq!(mirror.lookup_loc(k1), 1);
+
+        // Remove GPU frame -> falls back to DRAM, NOT evicted
+        policy.on_remove(TierKind::GpuVram, k1, FrameId(10));
+        assert_eq!(mirror.lookup_loc(k1), 2);
+        let mut buf = [0u8; 128];
+        assert_eq!(mirror.take_evicted(&mut buf, 4), 0);
+
+        // Re-insert k1 on DRAM (FrameId 11) and insert k2 (FrameId 2) to test select_victim + demotion
+        policy.on_insert(TierKind::HostDram, k1, FrameId(11));
+        policy.on_insert(TierKind::HostDram, k2, FrameId(2));
+        let v = policy.select_victim(TierKind::HostDram);
+        assert_eq!(v, Some((k1, FrameId(11))));
+        // While async spill / sync demotion is in flight, k1 MUST remain visible in DRAM and NOT evicted!
+        assert_eq!(mirror.lookup_loc(k1), 2);
+        assert_eq!(mirror.take_evicted(&mut buf, 4), 0);
+
+        // Spill completes: insert into NVMe, then remove from DRAM -> k1 stays live on NVMe, NOT evicted!
+        policy.on_insert(TierKind::LocalNvme, k1, FrameId(50));
+        policy.on_remove(TierKind::HostDram, k1, FrameId(11));
+        assert_eq!(mirror.lookup_loc(k1), 3);
+        assert_eq!(mirror.take_evicted(&mut buf, 4), 0);
+
+        // True eviction of k2 (DRAM only -> empty)
+        policy.on_remove(TierKind::HostDram, k2, FrameId(2));
+        assert_eq!(mirror.lookup_loc(k2), 0);
+        // Batch lookup check
+        let mut flags = [0u8; 3];
+        mirror.contains_batch_u8(&[k1, k2, k3], &mut flags);
+        assert_eq!(flags, [3, 0, 0]);
+
+        let n = mirror.take_evicted(&mut buf, 4);
+        assert_eq!(n, 1);
+        let got = ObjectKey([
+            u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+            u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+            u64::from_le_bytes(buf[16..24].try_into().unwrap()),
+            u64::from_le_bytes(buf[24..32].try_into().unwrap()),
+        ]);
+        assert_eq!(got, k2);
+        // Drained once -> empty now
+        assert_eq!(mirror.take_evicted(&mut buf, 4), 0);
+
+        // Final eviction of k1 from NVMe -> now k1 becomes evicted!
+        policy.on_remove(TierKind::LocalNvme, k1, FrameId(50));
+        assert_eq!(mirror.lookup_loc(k1), 0);
+        let n2 = mirror.take_evicted(&mut buf, 4);
+        assert_eq!(n2, 1);
+        let got1 = ObjectKey([
+            u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+            u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+            u64::from_le_bytes(buf[16..24].try_into().unwrap()),
+            u64::from_le_bytes(buf[24..32].try_into().unwrap()),
+        ]);
+        assert_eq!(got1, k1);
     }
 }

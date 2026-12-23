@@ -17,11 +17,11 @@ use vericache_core::spec::{CoreError, TimelineId};
 use vericache_core::timeline::TimelineKind;
 use vstd::prelude::{verus, Ghost, Tracked};
 
-use crate::device::{DeviceRuntime, DeviceSlotParts, PinnedHostRegistration};
-use crate::lease::DeviceLeaseGuard;
+use super::device::{DeviceRuntime, DeviceSlotParts, PinnedHostRegistration};
+use super::lease::DeviceLeaseGuard;
+use super::resources::{GpuConfig, ShardCaps};
+use super::CacheError;
 use crate::policy::{EvictionPolicy, PeerRoutingPolicy, TieringPolicy};
-use crate::resources::{GpuConfig, ShardCaps};
-use crate::CacheError;
 
 /// CUDA implementation of the facade's device runtime.
 pub struct CudaRuntime;

@@ -4,57 +4,49 @@
 //!   `set_nonblocking`/`MSG_PEEK` toggles.
 //! - [`NoTransport`]: zero-cost placeholder transport for local-only caches (0 peers).
 
-#[cfg(feature = "rdma")]
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-#[cfg(feature = "rdma")]
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use transfer::transport::ByteTransport;
-#[cfg(feature = "rdma")]
 use transfer::transport::GrantTag;
-#[cfg(feature = "rdma")]
 use vericache_core::backends::rdma::protocol::{
     ControlPayload, PROTOCOL_MAGIC, READ_GRANT_META_LEN, ReadGrantMeta, decode_control_payload,
     decode_read_grant_meta,
 };
 
-#[cfg(feature = "rdma")]
 const NVME_WARM_FLAG: u32 = 1 << 31;
-#[cfg(feature = "rdma")]
 const MAX_TELEMETRY_REQUESTS: usize = 4096;
 
 /// Metadata on the TCP envelope only. The verified channel receives the
 /// original bytes, including its original integrity trailer.
 #[derive(Default)]
-#[cfg(feature = "rdma")]
-pub(crate) struct PeerPathTelemetry {
+pub(super) struct PeerPathTelemetry {
     outgoing: BTreeMap<u64, (u64, u64)>,
     incoming: BTreeMap<u64, GrantTag>,
     revoke_notices: Option<HashSet<GrantTag>>,
     unilateral_revokes: usize,
 }
 
-#[cfg(feature = "rdma")]
 impl PeerPathTelemetry {
-    pub(crate) fn mark_donor_warm(&mut self, request_id: u64, address: u64, version: u64) {
+    pub(super) fn mark_donor_warm(&mut self, request_id: u64, address: u64, version: u64) {
         self.outgoing.insert(request_id, (address, version));
         if self.outgoing.len() > MAX_TELEMETRY_REQUESTS {
             self.outgoing.pop_first();
         }
     }
 
-    pub(crate) fn take_donor_warm(&mut self, request_id: u64, tag: GrantTag) -> bool {
+    pub(super) fn take_donor_warm(&mut self, request_id: u64, tag: GrantTag) -> bool {
         self.incoming.remove(&request_id) == Some(tag)
     }
 
-    pub(crate) fn begin_revoke_count(&mut self) {
+    pub(super) fn begin_revoke_count(&mut self) {
         self.revoke_notices = Some(HashSet::new());
         self.unilateral_revokes = 0;
     }
 
-    pub(crate) fn finish_revoke_count(&mut self) -> usize {
+    pub(super) fn finish_revoke_count(&mut self) -> usize {
         self.revoke_notices = None;
         std::mem::take(&mut self.unilateral_revokes)
     }
@@ -69,7 +61,6 @@ impl PeerPathTelemetry {
     }
 }
 
-#[cfg(feature = "rdma")]
 fn read_revoke_notice(frame: &[u8]) -> Option<GrantTag> {
     // NOTICE uses a one-byte channel header after the five-byte magic prefix.
     const NOTICE_BODY_START: usize = 6;
@@ -87,7 +78,6 @@ fn read_revoke_notice(frame: &[u8]) -> Option<GrantTag> {
     }
 }
 
-#[cfg(feature = "rdma")]
 fn read_grant(frame: &[u8]) -> Option<(ReadGrantMeta, GrantTag, u64)> {
     // Transfer channel framing: magic prefix, READ_GRANT header, payload, CRC32.
     const MAGIC_PREFIX: usize = 5;
@@ -107,7 +97,6 @@ fn read_grant(frame: &[u8]) -> Option<(ReadGrantMeta, GrantTag, u64)> {
 }
 
 fn frame_len(wire_len: u32) -> usize {
-    #[cfg(feature = "rdma")]
     let wire_len = wire_len & !NVME_WARM_FLAG;
     wire_len as usize
 }
@@ -125,7 +114,6 @@ pub struct TcpTransport {
     read_buf: Vec<u8>,
     read_pos: usize,
     write_buf: Vec<u8>,
-    #[cfg(feature = "rdma")]
     path_telemetry: Arc<Mutex<PeerPathTelemetry>>,
 }
 
@@ -143,13 +131,11 @@ impl TcpTransport {
             read_buf: Vec::with_capacity(READ_CHUNK_SIZE),
             read_pos: 0,
             write_buf: Vec::with_capacity(256),
-            #[cfg(feature = "rdma")]
             path_telemetry: Arc::default(),
         })
     }
 
-    #[cfg(feature = "rdma")]
-    pub(crate) fn path_telemetry(&self) -> Arc<Mutex<PeerPathTelemetry>> {
+    pub(super) fn path_telemetry(&self) -> Arc<Mutex<PeerPathTelemetry>> {
         Arc::clone(&self.path_telemetry)
     }
 
@@ -192,7 +178,6 @@ impl TcpTransport {
         let start = self.read_pos + 4;
         let end = start + n;
         let frame = self.read_buf[start..end].to_vec();
-        #[cfg(feature = "rdma")]
         if wire_len & NVME_WARM_FLAG != 0 {
             if let Some((meta, tag, _)) = read_grant(&frame) {
                 let mut telemetry = self.path_telemetry.lock().unwrap();
@@ -263,7 +248,6 @@ impl ByteTransport for TcpTransport {
         if frame.len() > MAX_FRAME_LEN {
             return Err(io::Error::other("frame exceeds limit"));
         }
-        #[cfg(feature = "rdma")]
         let n = if let Some((meta, _, address)) = read_grant(frame) {
             let outgoing = self.path_telemetry.lock().unwrap().outgoing.remove(&meta.request_id);
             if outgoing == Some((address, meta.version.pack())) {
@@ -405,7 +389,6 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
-    #[cfg(feature = "rdma")]
     fn second_revoke_notice_for_a_grant_counts_as_unilateral() {
         use vericache_core::backends::rdma::protocol::encode_control_payload;
 
@@ -426,7 +409,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "rdma")]
     fn donor_warm_metadata_crosses_tcp_without_changing_verified_grant_bytes() {
         use vericache_core::backends::rdma::protocol::encode_read_grant_meta;
         use vericache_core::spec::{ObjectKey, VersionId};

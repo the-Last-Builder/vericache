@@ -27,19 +27,17 @@ use vericache_core::spec::{
 #[cfg_attr(not(verus_only), allow(unused_imports))]
 use vstd::prelude::{Ghost, Tracked, verus};
 
-use crate::device::DeviceRuntime;
-use crate::lease::{DeviceLeaseGuard, HostLeaseGuard};
+use super::device::DeviceRuntime;
+use super::lease::{DeviceLeaseGuard, HostLeaseGuard};
+use super::resources::{NodeStorage, PeerLink, ShardCaps, StorageConfig};
+use super::target::{ReadTarget, WriteSource};
+use super::transport::PeerPathTelemetry;
+use super::{CacheError, CacheStats, DefaultDeviceRuntime, GpuReadHit, PollSummary, ReadHit};
 use crate::policy::{
-    DataDomain, EvictionPolicy, HitLocation, PeerMeta, PeerRoutingPolicy, PolicySet, TieringPolicy,
+    DataDomain, EvictionPolicy, HitLocation, NvmePromoFilter, PeerMeta, PeerRoutingPolicy,
+    PolicySet, TieringPolicy,
 };
-#[cfg(feature = "nvme")]
-use crate::policy::NvmePromoFilter;
-use crate::resources::{NodeStorage, PeerLink, ShardCaps, StorageConfig};
-use crate::target::{ReadTarget, WriteSource};
-use crate::transport::PeerPathTelemetry;
-use crate::{CacheError, CacheStats, DefaultDeviceRuntime, GpuReadHit, PollSummary, ReadHit};
 
-#[cfg(feature = "nvme")]
 struct PendingSpill {
     key: ObjectKey,
     dram_frame: FrameId,
@@ -47,7 +45,6 @@ struct PendingSpill {
     ticket: Ticket,
 }
 
-#[cfg(feature = "nvme")]
 struct PendingPeerNvmeFetch {
     peer_idx: usize,
     req_id: u64,
@@ -91,9 +88,7 @@ fn requester_peer_pipeline_cap(win_cap: usize, rd_cap: usize, tier_cap: usize) -
     headroom_cap.min(rd_cap).min(tier_cap).min(64)
 }
 
-#[cfg(feature = "nvme")]
 const PEER_NVME_WARM_CAP: usize = 64;
-#[cfg(feature = "nvme")]
 const DEFERRED_PEER_NVME_CAP: usize = 1024;
 
 struct ActiveReadChunk {
@@ -209,22 +204,17 @@ where
     internal_device_stream: Option<RT::Stream>,
     device_staging: Option<RT::Staging>,
     rdma_replenish_tokens: Vec<Tracked<EventSourceToken>>,
-    #[cfg(feature = "nvme")]
     pending_spills: Vec<PendingSpill>,
-    #[cfg(feature = "nvme")]
     pending_peer_nvme_fetches: Vec<PendingPeerNvmeFetch>,
     deferred_peer_fetches: Vec<(usize, u64, ObjectKey)>,
-    #[cfg(feature = "nvme")]
     deferred_peer_nvme_fetches: Vec<(usize, u64, ObjectKey)>,
     transient_remote_frames: HashSet<FrameId>,
     deferred_transient_remote: Vec<(ObjectKey, TierKind, FrameId)>,
     transient_donor_nvme: HashMap<FrameId, ObjectKey>,
     local_index: HashMap<ObjectKey, [Option<FrameId>; 3]>,
-    #[cfg(feature = "nvme")]
     nvme_promo_filter: NvmePromoFilter,
     probe_buf: Vec<usize>,
     cooperative_revoke_spin_budget: u32,
-    #[cfg(feature = "nvme")]
     in_peer_nvme_warm: bool,
     stats: CacheStats,
 }
@@ -237,7 +227,7 @@ where
     R: PeerRoutingPolicy,
 {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_parts(
+    pub(super) fn from_parts(
         node_id: u64,
         frame_size: usize,
         host_registered: bool,
@@ -272,22 +262,17 @@ where
             internal_device_stream,
             device_staging,
             rdma_replenish_tokens: Vec::new(),
-            #[cfg(feature = "nvme")]
             pending_spills: Vec::new(),
-            #[cfg(feature = "nvme")]
             pending_peer_nvme_fetches: Vec::new(),
             deferred_peer_fetches: Vec::new(),
-            #[cfg(feature = "nvme")]
             deferred_peer_nvme_fetches: Vec::new(),
             transient_remote_frames: HashSet::new(),
             deferred_transient_remote: Vec::new(),
             transient_donor_nvme: HashMap::new(),
             local_index: HashMap::new(),
-            #[cfg(feature = "nvme")]
             nvme_promo_filter: NvmePromoFilter::new(),
             probe_buf: Vec::new(),
             cooperative_revoke_spin_budget: 256,
-            #[cfg(feature = "nvme")]
             in_peer_nvme_warm: false,
             stats,
         }
@@ -359,7 +344,6 @@ where
 
     /// Peer requests or completions that still need progress from the worker.
     pub fn has_pending_peer_work(&self) -> bool {
-        #[cfg(feature = "nvme")]
         if !self.pending_peer_nvme_fetches.is_empty() || !self.deferred_peer_nvme_fetches.is_empty() {
             return true;
         }
@@ -452,7 +436,7 @@ where
     // =========================================================================
 
     /// Location-transparent read into any [`ReadTarget`] (`&mut [u8]`, `&mut Vec<u8>`,
-    /// or [`crate::GpuDst`]). Automatically resolves across Local GPU HBM, Local Pinned
+    /// or [`super::GpuDst`]). Automatically resolves across Local GPU HBM, Local Pinned
     /// Host DRAM, Local NVMe, and all connected RDMA / GPUDirect RDMA peers.
     pub fn get<Dst: ReadTarget<RT>>(
         &mut self,
@@ -462,7 +446,7 @@ where
         dst.load(self, key)
     }
 
-    /// Location-transparent write from any [`WriteSource`] (`&[u8]` or [`crate::GpuSrc`]).
+    /// Location-transparent write from any [`WriteSource`] (`&[u8]` or [`super::GpuSrc`]).
     /// Capacity reclamation, cascading demotion, and RDMA lease fencing are enforced
     /// automatically by the verified core.
     pub fn put<Src: WriteSource<RT>>(
@@ -484,7 +468,6 @@ where
         }
         self.stats.put_attempts += 1;
         self.reap_completed_spills();
-        #[cfg(feature = "nvme")]
         self.wait_pending_spill_for_key(key)?;
         self.ensure_tier_space(TierKind::HostDram)?;
         let (ver, frame) = self
@@ -572,7 +555,6 @@ where
         }
 
         // 3. Local NVMe (io_uring O_DIRECT warm -> Host DRAM -> dst)
-        #[cfg(feature = "nvme")]
         if let Some(dram_frame) = self.warm_host_from_nvme(key)? {
             let ver = self.read_host_frame_raw(dram_frame, dst)?;
             self.stats.nvme_hits += 1;
@@ -667,7 +649,6 @@ where
         }
 
         // 3. Local NVMe (io_uring warm -> Pinned DRAM -> optional promote -> GPU stream)
-        #[cfg(feature = "nvme")]
         if let Some(dram_frame) = self.warm_host_from_nvme(key)? {
             let read_frame = if self
                 .policy
@@ -873,14 +854,12 @@ where
         FFlush: FnMut() -> Result<(), CacheError>,
     {
         const CHUNK_SIZE: usize = 128;
-        #[cfg(feature = "nvme")]
         const NVME_PREFETCH_QD: usize = 64;
 
         let mut results: Vec<Option<ReadHit>> = vec![None; keys.len()];
         let gpu_tier = self.engine.device_tier();
         let gpu_cap = self.engine.device().map(|c| c.device_num_frames() as usize);
         let host_tier = self.engine.host_tier();
-        #[cfg(feature = "nvme")]
         let nvme_tier = self.engine.nvme_tier();
         let dram_cap = (self.engine.host().num_frames() as usize).max(1);
 
@@ -917,15 +896,9 @@ where
             // Phase 1: Parallel batched async io_uring NVMe prefetch for NVMe-only keys in this chunk
             // (deduplicated by ObjectKey + 2-hit promotion gate so 1st-hit NVMe reads reclaim DRAM
             // immediately after sync with zero write amplification).
-            #[cfg(feature = "nvme")]
             let mut from_nvme = vec![false; chunk_len];
-            #[cfg(feature = "nvme")]
             let mut transient_nvme = Vec::new();
-            #[cfg(not(feature = "nvme"))]
-            let transient_nvme = Vec::new();
-            #[cfg(feature = "nvme")]
             let mut promoted_nvme = false;
-            #[cfg(feature = "nvme")]
             if let Some(nt) = nvme_tier {
                 let mut nvme_seen: HashSet<ObjectKey> = HashSet::new();
                 let mut nvme_candidates: Vec<(usize, ObjectKey, FrameId)> = Vec::new();
@@ -1008,7 +981,6 @@ where
                             chunk_end = chunk_start + limit_len;
                             chunk_keys = &keys[chunk_start..chunk_end];
                             chunk_len = limit_len;
-                            #[cfg(feature = "nvme")]
                             from_nvme.truncate(limit_len);
                             remote_candidates.retain(|&(li, _)| li < limit_len);
                         }
@@ -1096,7 +1068,6 @@ where
                                 self.stats.remote_hits += 1;
                                 HitLocation::RemotePeer { node_id, gdr }
                             }
-                            #[cfg(feature = "nvme")]
                             _ if from_nvme[li] => {
                                 self.stats.nvme_hits += 1;
                                 HitLocation::LocalNvme
@@ -1136,7 +1107,6 @@ where
             flush_res?;
             self.stats.remote_nvme_warm_hits += remote_nvme_warm_hits;
 
-            #[cfg(feature = "nvme")]
             if promoted_nvme || (retain_remote && !remote_hits.is_empty()) {
                 let _ = self.kick_async_spills();
             }
@@ -1170,7 +1140,6 @@ where
         FWait: FnMut(usize) -> Result<(), CacheError>,
     {
         const PIPELINED_CHUNK_MAX: usize = 96;
-        #[cfg(feature = "nvme")]
         const NVME_PREFETCH_QD: usize = 64;
 
         let mut results: Vec<Option<ReadHit>> = vec![None; keys.len()];
@@ -1181,7 +1150,6 @@ where
         let gpu_tier = self.engine.device_tier();
         let gpu_cap = self.engine.device().map(|c| c.device_num_frames() as usize);
         let host_tier = self.engine.host_tier();
-        #[cfg(feature = "nvme")]
         let nvme_tier = self.engine.nvme_tier();
         let dram_cap = (self.engine.host().num_frames() as usize).max(1);
         let half_dram = (dram_cap / 2).max(1);
@@ -1243,15 +1211,9 @@ where
             }
 
             // Phase 1: Parallel batched async io_uring NVMe prefetch (overlapping with prev DMA!).
-            #[cfg(feature = "nvme")]
             let mut from_nvme = vec![false; chunk_len];
-            #[cfg(feature = "nvme")]
             let mut transient_nvme = Vec::new();
-            #[cfg(not(feature = "nvme"))]
-            let transient_nvme = Vec::new();
-            #[cfg(feature = "nvme")]
             let mut promoted_nvme = false;
-            #[cfg(feature = "nvme")]
             if let Some(nt) = nvme_tier {
                 let mut nvme_seen: HashSet<ObjectKey> = HashSet::new();
                 let mut nvme_candidates: Vec<(usize, ObjectKey, FrameId)> = Vec::new();
@@ -1334,7 +1296,6 @@ where
                             chunk_end = chunk_start + limit_len;
                             chunk_keys = &keys[chunk_start..chunk_end];
                             chunk_len = limit_len;
-                            #[cfg(feature = "nvme")]
                             from_nvme.truncate(limit_len);
                             remote_candidates.retain(|&(li, _)| li < limit_len);
                         }
@@ -1419,7 +1380,6 @@ where
                                 self.stats.remote_hits += 1;
                                 HitLocation::RemotePeer { node_id, gdr }
                             }
-                            #[cfg(feature = "nvme")]
                             _ if from_nvme[li] => {
                                 self.stats.nvme_hits += 1;
                                 HitLocation::LocalNvme
@@ -1484,7 +1444,6 @@ where
                 self.finish_gpu_read_chunk(held, transient_nvme, transient_remote);
             }
 
-            #[cfg(feature = "nvme")]
             if promoted_nvme || (retain_remote && !remote_hits.is_empty()) {
                 let _ = self.kick_async_spills();
             }
@@ -1544,7 +1503,6 @@ where
                         }
                         continue;
                     }
-                    #[cfg(feature = "nvme")]
                     self.wait_pending_spill_for_key(key)?;
                     if self.contains_local(key).is_some() {
                         continue;
@@ -1621,7 +1579,6 @@ where
 
     /// Manually spill a DRAM key to NVMe and evict its DRAM replica (useful for
     /// deterministic tier placement or testing).
-    #[cfg(feature = "nvme")]
     pub fn spill_key_to_nvme(&mut self, key: ObjectKey) -> Result<bool, CacheError> {
         let Some(_nvme_tier) = self.engine.nvme_tier() else {
             return Err(CacheError::Core(CoreError::UnsupportedTier));
@@ -1683,7 +1640,6 @@ where
     }
 
     /// Wait for submitted background I/O to retire, keeping peer sessions open.
-    #[cfg(feature = "nvme")]
     pub fn drain_background_io(&mut self) {
         let _ = self.submit_staged_nvme();
         while !self.pending_spills.is_empty() || !self.pending_peer_nvme_fetches.is_empty() {
@@ -1701,13 +1657,10 @@ where
         }
     }
 
-    #[cfg(not(feature = "nvme"))]
-    pub fn drain_background_io(&mut self) {}
 
     /// Retire background I/O and cleanly shut down all RDMA peer sessions.
     pub fn shutdown(&mut self) -> Result<(), CacheError> {
         self.deferred_peer_fetches.clear();
-        #[cfg(feature = "nvme")]
         self.deferred_peer_nvme_fetches.clear();
         self.drain_background_io();
         if !self.peer_metas.is_empty() {
@@ -1772,7 +1725,7 @@ where
     // Internal Helpers (Verified Enforcement + Multi-Tier Routing)
     // =========================================================================
 
-    pub(crate) fn read_host_frame_raw(
+    pub(super) fn read_host_frame_raw(
         &mut self,
         frame: FrameId,
         dst: &mut [u8],
@@ -1787,7 +1740,7 @@ where
             .map_err(CacheError::Core)
     }
 
-    pub(crate) fn release_local_lease_raw(
+    pub(super) fn release_local_lease_raw(
         &mut self,
         handle: ReadLeaseHandle,
         cap: Tracked<ShareCap>,
@@ -1860,7 +1813,6 @@ where
         }
     }
 
-    #[cfg(feature = "nvme")]
     fn warm_host_from_nvme(&mut self, key: ObjectKey) -> Result<Option<FrameId>, CacheError> {
         self.wait_pending_spill_for_key(key)?;
         let Some(nvme_frame) = self.engine
@@ -1882,13 +1834,8 @@ where
         Ok(Some(dram_frame))
     }
 
-    #[cfg(not(feature = "nvme"))]
-    fn warm_host_from_nvme(&mut self, _key: ObjectKey) -> Result<Option<FrameId>, CacheError> {
-        Ok(None)
-    }
 
     /// Stage one NVMe -> DRAM copy hop for the next submission.
-    #[cfg(feature = "nvme")]
     fn stage_nvme_to_dram_one(&mut self, nvme_frame: FrameId) -> Result<(FrameId, Ticket), CoreError> {
         self.engine.stage_nvme_to_dram(
             Tracked(self.caps.instance.borrow()),
@@ -1898,7 +1845,6 @@ where
     }
 
     /// Stage one DRAM -> NVMe copy hop for the next submission.
-    #[cfg(feature = "nvme")]
     fn stage_dram_to_nvme_one(&mut self, dram_frame: FrameId) -> Result<(FrameId, Ticket), CoreError> {
         self.engine.stage_dram_to_nvme(
             Tracked(self.caps.instance.borrow()),
@@ -1907,7 +1853,6 @@ where
         )
     }
 
-    #[cfg(feature = "nvme")]
     fn submit_staged_nvme(&mut self) -> Result<usize, CoreError> {
         let mut total = 0;
         while self.engine.nvme().is_some_and(|nvme| nvme.staged_len() > 0) {
@@ -1962,7 +1907,6 @@ where
 
     /// Reclaim 1st-hit transient NVMe DRAM frames immediately after DMA sync & lease release
     /// (zero NVMe write amplification because the NVMe replica already exists).
-    #[cfg(feature = "nvme")]
     fn reclaim_transient_nvme_frames(&mut self, frames: Vec<(ObjectKey, FrameId)>) {
         if frames.is_empty() {
             return;
@@ -1995,8 +1939,6 @@ where
         }
     }
 
-    #[cfg(not(feature = "nvme"))]
-    fn reclaim_transient_nvme_frames(&mut self, _frames: Vec<(ObjectKey, FrameId)>) {}
 
     fn index_remote_fetch(&mut self, key: ObjectKey, kind: TierKind, frame: FrameId) {
         self.index_insert(kind, key, frame);
@@ -2046,7 +1988,7 @@ where
         self.reclaim_transient_remote_frames(transient_remote);
     }
 
-    pub(crate) fn reclaim_transient_remote_frames(
+    pub(super) fn reclaim_transient_remote_frames(
         &mut self,
         frames: impl IntoIterator<Item = (ObjectKey, TierKind, FrameId)>,
     ) {
@@ -2107,7 +2049,6 @@ where
 
     fn pending_donor_keys(&self) -> impl Iterator<Item = ObjectKey> + '_ {
         let ready = self.deferred_peer_fetches.iter().map(|&(_, _, key)| key);
-        #[cfg(feature = "nvme")]
         let ready = ready
             .chain(self.pending_peer_nvme_fetches.iter().map(|f| f.key))
             .chain(self.deferred_peer_nvme_fetches.iter().map(|&(_, _, key)| key));
@@ -2228,7 +2169,6 @@ where
     /// Returns `(warmed_tags, transient_frames)` where `transient_frames` are 1st-hit NVMe
     /// keys that did not pass the 2-hit promotion gate and should be reclaimed immediately
     /// after chunk DMA sync.
-    #[cfg(feature = "nvme")]
     fn warm_nvme_keys_parallel(
         &mut self,
         candidates: &[(usize, ObjectKey, FrameId)],
@@ -2354,7 +2294,6 @@ where
     }
 
     /// Reap completed donor NVMe warms and return their requests to admission.
-    #[cfg(feature = "nvme")]
     fn reap_completed_peer_nvme_fetches(&mut self) -> usize {
         if self.pending_peer_nvme_fetches.is_empty() {
             return 0;
@@ -2407,12 +2346,11 @@ where
     /// hits for their warm and reject requests with no local replica.
     fn admit_inbound_peer_fetches(
         &mut self,
-        #[cfg(feature = "nvme")] can_stage_nvme: bool,
-        #[cfg(feature = "nvme")] warming: &HashMap<ObjectKey, (FrameId, FrameId, Ticket)>,
-        #[cfg(feature = "nvme")] nvme_to_stage: &mut Vec<(usize, u64, ObjectKey)>,
+        can_stage_nvme: bool,
+        warming: &HashMap<ObjectKey, (FrameId, FrameId, Ticket)>,
+        nvme_to_stage: &mut Vec<(usize, u64, ObjectKey)>,
     ) -> Result<bool, CoreError> {
         let num_peers = self.engine.peer_count();
-        #[cfg(feature = "nvme")]
         let nvme_tier = self.engine.nvme_tier();
         let mut posted = false;
         let mut first_error = None;
@@ -2424,7 +2362,6 @@ where
                 inbound.push((req_id, key));
             }
         }
-        #[cfg(feature = "nvme")]
         if can_stage_nvme {
             for (peer_idx, req_id, key) in core::mem::take(&mut self.deferred_peer_nvme_fetches) {
                 if let Some(inbound) = per_peer.get_mut(peer_idx) {
@@ -2471,7 +2408,6 @@ where
                     self.deferred_peer_fetches.push(request);
                     continue;
                 }
-                #[cfg(feature = "nvme")]
                 if let Some(&(nvme_frame, dram_frame, ticket)) = warming.get(&key) {
                     self.pending_peer_nvme_fetches.push(PendingPeerNvmeFetch {
                         peer_idx,
@@ -2483,7 +2419,6 @@ where
                     });
                     continue;
                 }
-                #[cfg(feature = "nvme")]
                 if nvme_tier.is_some_and(|tier| {
                     self.lookup_tier_fast(key, TierKind::LocalNvme, tier).is_some()
                 }) {
@@ -2510,7 +2445,6 @@ where
     }
 
     /// Stage NVMe reads after ready grants have had a chance to complete.
-    #[cfg(feature = "nvme")]
     fn stage_inbound_peer_nvme_fetches(
         &mut self,
         nvme_tier: TierId,
@@ -2589,34 +2523,27 @@ where
         }
 
         // Reap completed warms and bring the CQ and incoming requests up to date.
-        #[cfg(feature = "nvme")]
         self.reap_completed_peer_nvme_fetches();
         self.ensure_replenish_tokens(16);
         let mut progress = self.pump_peers()?;
 
         // Admit ready requests. A follow-up pump can finish their binds and
         // buffers any new arrivals for the next admission pass.
-        #[cfg(feature = "nvme")]
         let nvme_tier = self
             .engine
             .nvme_tier()
             .filter(|_| _allow_nvme_warm && !self.in_peer_nvme_warm);
-        #[cfg(feature = "nvme")]
         let warming = self
             .pending_peer_nvme_fetches
             .iter()
             .map(|f| (f.key, (f.nvme_frame, f.dram_frame, f.ticket)))
             .collect();
-        #[cfg(feature = "nvme")]
         let mut nvme_to_stage = Vec::new();
-        #[cfg(feature = "nvme")]
         let admission = self.admit_inbound_peer_fetches(
             nvme_tier.is_some(),
             &warming,
             &mut nvme_to_stage,
         );
-        #[cfg(not(feature = "nvme"))]
-        let admission = self.admit_inbound_peer_fetches();
         let admission = admission
             .map_err(CacheError::Core)
             .and_then(|posted| {
@@ -2626,7 +2553,6 @@ where
                 Ok(())
             });
         if let Err(e) = admission {
-            #[cfg(feature = "nvme")]
             self.deferred_peer_fetches.extend(nvme_to_stage);
             return Err(e);
         }
@@ -2646,7 +2572,6 @@ where
 
         // Make room and stage new warms after admission. Space reclamation
         // can re-enter peer polling during this phase.
-        #[cfg(feature = "nvme")]
         if let Some(tier) = nvme_tier {
             self.in_peer_nvme_warm = true;
             self.stage_inbound_peer_nvme_fetches(tier, nvme_to_stage, warming);
@@ -3160,7 +3085,6 @@ where
         Ok(hit)
     }
 
-    #[cfg(feature = "nvme")]
     fn reap_completed_spills(&mut self) -> usize {
         if self.pending_spills.is_empty() {
             return 0;
@@ -3207,12 +3131,7 @@ where
         retired
     }
 
-    #[cfg(not(feature = "nvme"))]
-    fn reap_completed_spills(&mut self) -> usize {
-        0
-    }
 
-    #[cfg(feature = "nvme")]
     fn wait_pending_spill_for_key(&mut self, key: ObjectKey) -> Result<(), CacheError> {
         while self.pending_spills.iter().any(|p| p.key == key) {
             let _ = self.poll_peers_nonblocking_inner(false);
@@ -3227,7 +3146,6 @@ where
         Ok(())
     }
 
-    #[cfg(feature = "nvme")]
     fn kick_async_spills(&mut self) -> Result<(), CacheError> {
         let Some(wm) = self.policy.tiering.dram_spill_watermark() else {
             return Ok(());
@@ -3288,11 +3206,6 @@ where
         Ok(())
     }
 
-    #[inline]
-    #[cfg(not(feature = "nvme"))]
-    fn kick_async_spills(&mut self) -> Result<(), CacheError> {
-        Ok(())
-    }
 
     fn frame_valid_published_on_tier(
         &self,
@@ -3333,7 +3246,6 @@ where
             }
             attempts += 1;
 
-            #[cfg(feature = "nvme")]
             if tier_kind == TierKind::HostDram {
                 // Proactively top up async QD=64 spills before falling back to sync eviction
                 // so write bursts never fall off the QD=1 sync-spill cliff.
@@ -3368,7 +3280,6 @@ where
                 }
                 // The LRU can be empty while its victims are still being spilled.
                 // Wait for another completion before reporting exhausted capacity.
-                #[cfg(feature = "nvme")]
                 if tier_kind == TierKind::HostDram && !self.pending_spills.is_empty() {
                     continue;
                 }
@@ -3410,7 +3321,6 @@ where
                             }
                         }
                     }
-                    #[cfg(feature = "nvme")]
                     (TierKind::HostDram, TierKind::LocalNvme) => {
                         if self.engine.nvme_tier().is_some() {
                             if !self.has_matching_nvme_replica(vkey, vframe)
@@ -3499,19 +3409,14 @@ where
 mod tests {
     use super::*;
     use crate::policy::{CascadeTiering, DefaultPolicy, LruEviction, ProbeAllPeers};
-    #[cfg(feature = "nvme")]
-    use crate::resources::NvmeConfig;
-    use crate::resources::StorageConfig;
-    use crate::transport::NoTransport;
-    #[cfg(feature = "nvme")]
+    use crate::runtime::resources::NvmeConfig;
+    use crate::runtime::resources::StorageConfig;
+    use crate::runtime::transport::NoTransport;
     use std::path::PathBuf;
-    #[cfg(feature = "nvme")]
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    #[cfg(feature = "nvme")]
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    #[cfg(feature = "nvme")]
     fn temp_nvme_dir(tag: &str) -> PathBuf {
         let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
@@ -3597,7 +3502,6 @@ mod tests {
     } // verus!
 
     #[test]
-    #[cfg(feature = "nvme")]
     fn remote_fetches_drop_without_nvme_writes_under_both_eviction_paths() {
         let nvme_dir = temp_nvme_dir("remote_no_spill");
         let cfg = StorageConfig::new(0, 4096, 1).with_nvme(NvmeConfig::new(&nvme_dir, 4));
@@ -3633,7 +3537,7 @@ mod tests {
 
     #[test]
     fn cpu_only_runtime_supports_host_io_and_eviction() -> Result<(), CacheError> {
-        use crate::{CpuOnlyRuntime, NoDeviceSlot, NoDeviceStream};
+        use crate::runtime::{CpuOnlyRuntime, NoDeviceSlot, NoDeviceStream};
 
         let mut storage =
             NodeStorage::<CpuOnlyRuntime>::new_with_runtime(StorageConfig::new(0, 4096, 1))?;
@@ -3769,7 +3673,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "nvme")]
     fn gpu_read_batch_chunking_nvme_qd64_and_lease_headroom() {
         let nvme_dir = temp_nvme_dir("batch_qd64");
         // 48 DRAM frames + 96 NVMe frames, max_leases = 256 (and queue_depth = 128).
@@ -3841,7 +3744,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "nvme")]
     fn nvme_two_hit_promotion_gate_reclaims_first_hit_and_promotes_second() {
         let nvme_dir = temp_nvme_dir("two_hit_promo");
         let mut cfg = StorageConfig::new(0, 4096, 8).with_nvme(NvmeConfig {
@@ -3903,7 +3805,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "nvme")]
     fn gpu_read_batch_pipelined_double_buffer_overlap_and_error_lease_cleanup() {
         let nvme_dir = temp_nvme_dir("pipelined_dbuf");
         let mut cfg = StorageConfig::new(0, 4096, 32).with_nvme(NvmeConfig {
@@ -4035,7 +3936,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "nvme")]
     fn async_spill_watermark_burst_writes_keep_all_keys_resident() {
         use crate::policy::{CascadeTiering, LruEviction, PolicySet, ProbeAllPeers};
 
@@ -4162,7 +4062,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "nvme")]
     fn peer_nvme_reaped_frame_survives_dram_pressure() {
         let nvme_dir = temp_nvme_dir("peer_nvme_reap_survive");
         let mut cfg = StorageConfig::new(0, 4096, 4).with_nvme(NvmeConfig {
@@ -4228,7 +4127,6 @@ mod tests {
 
     verus! {
     #[test]
-    #[cfg(feature = "nvme")]
     fn donor_nvme_warm_is_reclaimed_after_pending_request_and_lease_release() {
         let nvme_dir = temp_nvme_dir("donor_nvme_grant_release");
         let cfg = StorageConfig::new(0, 4096, 2).with_nvme(NvmeConfig::new(&nvme_dir, 4));

@@ -77,16 +77,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
-name = "vericache"
-version = "0.1.0"
-dependencies = [
- "vericache-core",
- "vericache-foundation",
- "vericache-transfer",
- "vstd",
-]
-
-[[package]]
 name = "vericache-core"
 version = "0.1.0"
 dependencies = [
@@ -118,8 +108,10 @@ dependencies = [
 name = "vericache-python"
 version = "0.1.0"
 dependencies = [
- "vericache",
  "vericache-core",
+ "vericache-foundation",
+ "vericache-transfer",
+ "vstd",
 ]
 
 [[package]]

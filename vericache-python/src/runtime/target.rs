@@ -5,10 +5,10 @@
 use transfer::transport::ByteTransport;
 use vericache_core::spec::{ObjectKey, VersionId};
 
-use crate::cache::VeriCache;
-use crate::device::DeviceRuntime;
+use super::cache::VeriCache;
+use super::device::DeviceRuntime;
+use super::{CacheError, DefaultDeviceRuntime, GpuReadHit, ReadHit};
 use crate::policy::{EvictionPolicy, PeerRoutingPolicy, TieringPolicy};
-use crate::{CacheError, DefaultDeviceRuntime, GpuReadHit, ReadHit};
 
 /// Destination buffer passed to [`VeriCache::get`].
 pub trait ReadTarget<RT: DeviceRuntime = DefaultDeviceRuntime> {

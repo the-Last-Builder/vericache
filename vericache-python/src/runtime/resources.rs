@@ -18,7 +18,6 @@ use transfer::rdma::{
 use transfer::transport::{ByteTransport, Channel};
 use vericache_core::backends::DeviceAttachment;
 use vericache_core::backends::host::HostBackend;
-#[cfg(feature = "nvme")]
 use vericache_core::backends::nvme::NvmeBackend;
 use vericache_core::backends::rdma::RdmaBackend;
 use vericache_core::backends::rdma::peer::PeerSession;
@@ -29,12 +28,12 @@ use vericache_core::kernel::CacheCore;
 #[cfg_attr(not(verus_only), allow(unused_imports))]
 use vstd::prelude::{Ghost, Tracked, verus};
 
-use crate::cache::VeriCache;
+use super::cache::VeriCache;
 #[cfg(feature = "cuda")]
-pub use crate::cuda_runtime::{CudaRuntime, GpuSlot, GpuStream};
-use crate::device::{DeviceRuntime, PinnedHostRegistration};
+pub use super::cuda_runtime::{CudaRuntime, GpuSlot, GpuStream};
+use super::device::{DeviceRuntime, PinnedHostRegistration};
+use super::{CacheError, DefaultDeviceRuntime};
 use crate::policy::{EvictionPolicy, PeerMeta, PeerRoutingPolicy, PolicySet, TieringPolicy};
-use crate::{CacheError, DefaultDeviceRuntime};
 
 /// Default per-shard version sequence budget (`2^40` versions per shard).
 pub const DEFAULT_SHARD_VERSION_QUOTA: u64 = 1u64 << 40;
@@ -67,19 +66,19 @@ verus! {
 /// Per-shard capabilities used to initialize backends and allocate caller resources.
 #[cfg_attr(not(verus_only), allow(dead_code))]
 pub struct ShardCaps {
-    pub(crate) node: u64,
+    pub(super) node: u64,
     pub instance: Tracked<TransferInstance>,
     pub alloc: Tracked<AllocSource>,
-    pub(crate) events: Tracked<EventSourceAllocator>,
-    pub(crate) shares: Tracked<ShareSource>,
-    pub(crate) version_instance: Tracked<VersionInstance>,
-    pub(crate) versions: Option<Tracked<VersionSource>>,
-    pub(crate) version_start: u64,
-    pub(crate) version_limit: u64,
+    pub(super) events: Tracked<EventSourceAllocator>,
+    pub(super) shares: Tracked<ShareSource>,
+    pub(super) version_instance: Tracked<VersionInstance>,
+    pub(super) versions: Option<Tracked<VersionSource>>,
+    pub(super) version_start: u64,
+    pub(super) version_limit: u64,
 }
 
 impl ShardCaps {
-    pub(crate) fn take(node_id: u64) -> Result<Self, CacheError> {
+    pub(super) fn take(node_id: u64) -> Result<Self, CacheError> {
         let shard = take_shard_sources(node_id, DEFAULT_SHARD_VERSION_QUOTA)?;
         Ok(Self {
             node: shard.node,
@@ -103,16 +102,15 @@ impl ShardCaps {
         self.mint_event(Ghost(EventSourceKind::host()))
     }
 
-    #[cfg(feature = "nvme")]
-    pub(crate) fn mint_nvme(&mut self) -> Tracked<EventSourceToken> {
+    pub(super) fn mint_nvme(&mut self) -> Tracked<EventSourceToken> {
         Tracked(self.events.borrow_mut().mint(EventSourceKind::io_uring()))
     }
 
-    pub(crate) fn mint_rdma(&mut self) -> Tracked<EventSourceToken> {
+    pub(super) fn mint_rdma(&mut self) -> Tracked<EventSourceToken> {
         Tracked(self.events.borrow_mut().mint(EventSourceKind::rdma_qp()))
     }
 
-    pub(crate) fn make_versioned_core(
+    pub(super) fn make_versioned_core(
         &mut self,
         frame_size: usize,
         max_leases: usize,
@@ -137,7 +135,7 @@ impl ShardCaps {
     }
 }
 
-pub(crate) fn select_type2_rdma_device(
+pub(super) fn select_type2_rdma_device(
     caps: &mut ShardCaps,
     requested: Option<&str>,
 ) -> Result<DeviceContext, CacheError> {
@@ -435,11 +433,11 @@ impl<T: ByteTransport> PeerLink<T> {
 /// Step 1 of zero-`unsafe` initialization: owns the base Host DRAM slab and
 /// optional RDMA `DeviceContext`.
 pub struct NodeStorage<RT: DeviceRuntime = DefaultDeviceRuntime> {
-    pub(crate) config: StorageConfig,
-    pub(crate) host: Box<HostBackend>,
-    pub(crate) rdma_device: Option<DeviceContext>,
-    pub(crate) pending_core: Option<Box<CacheCore>>,
-    pub(crate) pending_caps: Option<ShardCaps>,
+    pub(super) config: StorageConfig,
+    pub(super) host: Box<HostBackend>,
+    pub(super) rdma_device: Option<DeviceContext>,
+    pub(super) pending_core: Option<Box<CacheCore>>,
+    pub(super) pending_caps: Option<ShardCaps>,
     runtime: PhantomData<fn() -> RT>,
 }
 
@@ -454,10 +452,6 @@ verus! {
 impl<RT: DeviceRuntime> NodeStorage<RT> {
     /// Allocate storage for the selected runtime. Device resources attach in `attach_tiers`.
     pub fn new_with_runtime(config: StorageConfig) -> Result<Self, CacheError> {
-        #[cfg(not(feature = "nvme"))]
-        if config.nvme.is_some() {
-            return Err(vericache_core::spec::CoreError::UnsupportedTier.into());
-        }
         let mut caps = ShardCaps::take(config.node_id)?;
         let total_frames = (config.dram_frames as usize)
             .saturating_add(config.gpu.as_ref().map_or(0, |g| g.hbm_frames as usize))
@@ -563,13 +557,13 @@ impl<RT: DeviceRuntime> NodeStorage<RT> {
 /// Borrows node storage and owns the optional device backend and RDMA protection domain.
 pub struct AttachedStorage<'s, RT: DeviceRuntime = DefaultDeviceRuntime> {
     host_registration: Option<Box<dyn PinnedHostRegistration + 's>>,
-    pub(crate) config: StorageConfig,
-    pub(crate) host: &'s HostBackend,
-    pub(crate) device: Option<Box<RT::Backend<'s>>>,
-    pub(crate) rdma_device: Option<&'s DeviceContext>,
-    pub(crate) pd: Option<ProtectionDomain<'s>>,
-    pub(crate) pending_core: Option<Box<CacheCore>>,
-    pub(crate) pending_caps: Option<ShardCaps>,
+    pub(super) config: StorageConfig,
+    pub(super) host: &'s HostBackend,
+    pub(super) device: Option<Box<RT::Backend<'s>>>,
+    pub(super) rdma_device: Option<&'s DeviceContext>,
+    pub(super) pd: Option<ProtectionDomain<'s>>,
+    pub(super) pending_core: Option<Box<CacheCore>>,
+    pub(super) pending_caps: Option<ShardCaps>,
 }
 
 impl<'s, RT: DeviceRuntime> AttachedStorage<'s, RT> {
@@ -596,7 +590,6 @@ impl<'s, RT: DeviceRuntime> AttachedStorage<'s, RT> {
             .take()
             .ok_or_else(|| CacheError::Init("AttachedStorage::open_cache already called".into()))?;
 
-        #[cfg(feature = "nvme")]
         let nvme = match &self.config.nvme {
             Some(ncfg) => {
                 let dir_str = ncfg
@@ -619,8 +612,6 @@ impl<'s, RT: DeviceRuntime> AttachedStorage<'s, RT> {
             }
             None => None,
         };
-        #[cfg(not(feature = "nvme"))]
-        let nvme = None;
 
         let device = self.device.as_deref().map(RT::borrow_backend);
         let mut peer_sessions = Vec::with_capacity(peers.len());
@@ -644,8 +635,8 @@ impl<'s, RT: DeviceRuntime> AttachedStorage<'s, RT> {
 
             for (idx, link) in peers.into_iter().enumerate() {
                 let tcp = (&link.transport as &dyn std::any::Any)
-                    .downcast_ref::<crate::transport::TcpTransport>();
-                peer_path_telemetry.push(tcp.map(crate::transport::TcpTransport::path_telemetry));
+                    .downcast_ref::<super::transport::TcpTransport>();
+                peer_path_telemetry.push(tcp.map(super::transport::TcpTransport::path_telemetry));
                 let cq = CompletionQueue::new(dev, rcfg.cq_depth as i32, caps.mint_rdma())
                     .map_err(|e| CacheError::Init(format!("CompletionQueue::new failed: {e:?}")))?;
                 let psn = link

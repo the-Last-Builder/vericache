@@ -62,9 +62,10 @@ check: verify audit fmt-check
 # High-assurance dual-SMT gate: (Z3 AND CVC5) verify + audit + fmt-check.
 check-dual: verify-dual audit fmt-check
 
-# Check erased-build compilation across all targets.
+# Check erased-build compilation for the verified workspace and serving crate.
 cargo-check:
     cargo check --workspace --tests
+    cargo check --manifest-path vericache-python/Cargo.toml --tests
 
 # Compile the English technical report PDF using Tectonic.
 report:

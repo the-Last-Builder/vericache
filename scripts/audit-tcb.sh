@@ -24,9 +24,9 @@ check_exact_list() {
   fi
 }
 
-# 1. Exact FFI Rust file inventory across all workspace crates
+# 1. Exact FFI Rust file inventory across the verified workspace and serving sources
 actual_ffi="$(
-  find "${verified_crates[@]}" \
+  find "${verified_crates[@]}" vericache-python/src vericache-python/tests \
     -type f -name '*ffi*.rs' | LC_ALL=C sort
 )"
 expected_ffi="$(cat <<'EOF' | LC_ALL=C sort

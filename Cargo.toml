@@ -7,7 +7,7 @@ members = [
     "vericache-kernel",
     "vericache-core",
 ]
-exclude = ["vericache", "vericache-python"]
+exclude = ["vericache-python"]
 
 [workspace.package]
 version = "0.1.0"

@@ -13,8 +13,8 @@ use vericache_core::provenance::ValueCertificate;
 use vericache_core::spec::{CoreError, FrameId, TimelineId};
 use vstd::prelude::{Ghost, Tracked};
 
-use crate::CacheError;
-use crate::resources::{GpuConfig, ShardCaps};
+use super::CacheError;
+use super::resources::{GpuConfig, ShardCaps};
 
 /// Borrow of a caller slot and its capabilities for verified device reads and writes.
 pub struct DeviceSlotParts<'storage, 'slot, D: DeviceBackend<'storage>> {

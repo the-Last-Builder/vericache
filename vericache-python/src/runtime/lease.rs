@@ -10,9 +10,9 @@ use vericache_core::backends::{DeviceBackend, DeviceLease, DeviceSlice};
 use vericache_core::engine::HostLease;
 use vericache_core::spec::{FrameId, SyncPoint, Ticket, VersionId};
 
-use crate::DefaultDeviceRuntime;
-use crate::cache::VeriCache;
-use crate::device::DeviceRuntime;
+use super::DefaultDeviceRuntime;
+use super::cache::VeriCache;
+use super::device::DeviceRuntime;
 use crate::policy::{EvictionPolicy, HitLocation, PeerRoutingPolicy, TieringPolicy};
 
 /// Zero-copy read-only lease on a published Host DRAM frame.
@@ -36,7 +36,7 @@ where
     P: TieringPolicy,
     R: PeerRoutingPolicy,
 {
-    pub(crate) fn new(
+    pub(super) fn new(
         cache: &'cache mut VeriCache<'storage, T, E, P, R, RT>,
         lease: HostLease<'storage>,
         location: HitLocation,
@@ -70,7 +70,7 @@ where
 
     /// Synchronously copy the leased frame's bytes into `dst` using the cache's
     /// verified `HostBackend` read path.
-    pub fn copy_into(&mut self, dst: &mut [u8]) -> Result<(), crate::CacheError> {
+    pub fn copy_into(&mut self, dst: &mut [u8]) -> Result<(), super::CacheError> {
         let frame = self.frame();
         self.cache.read_host_frame_raw(frame, dst)?;
         Ok(())
@@ -117,7 +117,7 @@ where
     P: TieringPolicy,
     R: PeerRoutingPolicy,
 {
-    pub(crate) fn new(
+    pub(super) fn new(
         cache: &'cache mut VeriCache<'storage, T, E, P, R, RT>,
         lease: DeviceLease,
         location: HitLocation,

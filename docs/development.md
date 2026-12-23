@@ -27,15 +27,15 @@ Root `Justfile` (run via `./image/dev.sh exec just <recipe>`):
 
 | Recipe | Purpose |
 |---|---|
-| `verify` | Verify all 3 crates under Z3 (`vericache-core` with `--no-cheating`) |
-| `verify-cvc5` | Verify all 3 crates under CVC5 in isolated `target/cvc5` (`--fwd-verus-args-to roots -- -V cvc5`, `--no-cheating` on `core`) |
+| `verify` | Verify all five workspace crates under Z3, with `--no-cheating` on the kernel and core crates |
+| `verify-cvc5` | Verify the same crates under CVC5 using `target/cvc5` |
 | `verify-dual` | Run both `verify` and `verify-cvc5` (`Z3 ∧ CVC5`) |
 | `audit-rules` | Run `ast-grep test` on all `rule-tests/*-test.yml` |
 | `audit` | Run `audit-rules`, `./scripts/audit-tcb.sh`, and per-crate `ast-grep` scans |
 | `fmt` / `fmt-check` | Format or check all Rust/Verus sources and tests via `verusfmt` |
 | `check` | Fast daily gate: `verify audit fmt-check` |
 | `check-dual` | Release gate: `verify-dual audit fmt-check` |
-| `cargo-check` | Run erased compilation (`cargo check --workspace --tests`) |
+| `cargo-check` | Compile the verified workspace and the separate `vericache-python` crate, including their test targets |
 
 Per-crate checks can also be invoked inside each crate directory (e.g., `just --justfile vericache-core/Justfile audit`).
 
@@ -54,4 +54,12 @@ Before running hardware tests, inspect GPU/NIC PCIe affinity with `nvidia-smi to
 ./image/dev.sh hw <gpu0,gpu1> <uverbs_dev> <rdma_dev> cargo test --workspace --offline
 # Example:
 VERICACHE_RDMA_GID_INDEX=3 ./image/dev.sh hw 0,1 uverbs0 mlx5_0 cargo test --workspace --offline
+```
+
+Run the serving integration tests `host_write_batch` and `location_transparent_e2e` with the `vericache-python` manifest.
+
+```bash
+./image/dev.sh hw 0,1 uverbs0 mlx5_0 cargo test --offline \
+  --manifest-path vericache-python/Cargo.toml \
+  --test host_write_batch --test location_transparent_e2e
 ```

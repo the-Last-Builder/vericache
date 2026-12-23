@@ -1,6 +1,7 @@
-use vericache::transport::NoTransport;
-use vericache::{CacheError, DefaultPolicy, GpuConfig, StorageConfig, VeriCache};
-use vericache_core::spec::ObjectKey;
+use vericache_python::policy::DefaultPolicy;
+use vericache_python::runtime::{
+    CacheError, GpuConfig, NoTransport, ObjectKey, StorageConfig, VeriCache,
+};
 
 fn key(id: u64) -> ObjectKey {
     ObjectKey([id, 0, 0, 0])

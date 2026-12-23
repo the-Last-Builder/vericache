@@ -1,5 +1,5 @@
 //! End-to-end tests demonstrating true location transparency and
-//! **Unverified Policy + Verified Enforcement** in the `vericache` facade:
+//! **Unverified Policy + Verified Enforcement** in the `vericache-python` runtime:
 //!
 //! 1. `local_host_and_nvme_location_transparency`: single `cache.get(key, &mut buf)`
 //!    transparently hits Local DRAM and Local NVMe (after LRU cascade spill) + RAII `lease_host`.
@@ -23,11 +23,13 @@ use transfer::cuda;
 use transfer::domain::DeviceId;
 use transfer::rdma::DeviceContext;
 use transfer::transport::ByteTransport;
-use vericache::{
-    CacheError, CascadeTiering, DefaultPolicy, EvictionPolicy, FrameId, GpuConfig, GpuDst, GpuSrc,
-    HitLocation, LruEviction, NoTiering, NoTransport, NodeStorage, NvmeConfig, ObjectKey, PeerLink,
-    PeerMeta, PeerRoutingPolicy, PolicySet, ProbeAllPeers, RdmaConfig, StorageConfig, TcpTransport,
-    TierKind, VeriCache,
+use vericache_python::policy::{
+    CascadeTiering, DefaultPolicy, EvictionPolicy, HitLocation, LruEviction, NoTiering, PeerMeta,
+    PeerRoutingPolicy, PolicySet, ProbeAllPeers,
+};
+use vericache_python::runtime::{
+    CacheError, FrameId, GpuConfig, GpuDst, GpuSrc, NoTransport, NodeStorage, NvmeConfig, ObjectKey,
+    PeerLink, RdmaConfig, StorageConfig, TcpTransport, TierKind, VeriCache,
 };
 
 const FRAME_SIZE: usize = 4096;

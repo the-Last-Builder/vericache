@@ -15,6 +15,6 @@
 
 ---
 
-## Intentionally Decoupled Outside the Verified Core
+## Serving Layer
 
-- **Placement & Eviction Policy (`policy.rs`)** and **Multi-Shard Routing / Cluster Scheduling (`engine/shard.rs`)** are intentionally kept decoupled outside the `vericache-core` verified core so heuristic policy and sharding layers can evolve freely without enlarging the verified safety kernel or weakening `CacheCore` / `ValueCertificate` invariants.
+- `vericache-python` houses the location-transparent cache runtime and the heuristics for eviction, tiering, promotion, and peer routing. `vericache-core` enforces cache and value invariants when the runtime acts on those hints.

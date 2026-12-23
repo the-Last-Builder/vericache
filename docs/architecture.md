@@ -1,14 +1,18 @@
 # Architecture & Memory Model
 
-VeriCache separates pure concurrency math from hardware FFI and storage management:
+The serving crate coordinates cache operations through the verified workspace.
 
 ```text
-  vericache-core         Hardware-free CacheCore (spec, provenance, timeline, frame, catalog, kernel)
-                         + Pluggable backends (host, cuda, nvme, rdma, compose)
-                         + LocalEngine<'a> & Multi-Peer DistributedEngine<'a, T>
+  vericache-python       Cache policy, location-transparent runtime, C ABI, and vLLM connector
          │
          ▼
-  vericache-transfer     SlotLoc/SlotRef domain, NodeContext & ShardAllocator,
+  vericache-core         Pluggable backends, LocalEngine, and multi-peer DistributedEngine
+         │
+         ▼
+  vericache-kernel       Hardware-free CacheCore, provenance, timeline, frame, and catalog
+         │
+         ▼
+  transfer crates        SlotLoc/SlotRef domain, NodeContext & ShardAllocator,
                          single-key SlotToken/ShareCap/RevokedToken/VersionBinding,
                          RAII-guarded Host / CUDA / io_uring / libibverbs wrappers,
                          CRC32-checked non-blocking Channel<T, A> over ByteTransport
@@ -18,6 +22,10 @@ VeriCache separates pure concurrency math from hardware FFI and storage manageme
                          History state machine (race_free, every_event_isolated, read_returns_last_write),
                          HistoryTokens (VerusSync tokenized state machine)
 ```
+
+`vericache-transfer-core` supplies the transfer domain, capabilities, and channel used by the hardware backends in `vericache-transfer`.
+
+The Python worker uses `vericache_python::runtime::VeriCache` for location-transparent reads, writes, and leases. The [runtime](../vericache-python/src/runtime/mod.rs) attaches storage and peers and drives I/O through the verified engine. The [policy module](../vericache-python/src/policy.rs) supplies eviction, tiering, promotion, and peer-routing hints, and mirrors local key presence for the C ABI. Both modules forbid `unsafe`.
 
 ---
 
@@ -49,7 +57,7 @@ Instead of tracking per-byte `IMap<PhysicalLoc, Slot>` tokens, VeriCache models 
 
 ## 3. Borrow Architecture, Multi-Peer RDMA & Cross-Backend Composition
 
-VeriCache achieves concurrent 4-tier access across CPU, GPU, NVMe, and $N$ RDMA peers with **zero `unsafe`** outside `vericache-transfer/src/*/ffi.rs` and zero self-referential structs:
+The verified cache coordinates concurrent access across CPU, GPU, NVMe, and $N$ RDMA peers through borrowed backends. Its `unsafe` code is confined to the audited FFI files.
 
 1. `HostBackend` owns the 4096-aligned `HostBuffer` slab and exposes `&self`-shared `put_host_with` / `read_frame_into_with` using an external `&mut HostContext`.
 2. `CudaBackend<'a>` optionally pins `&'a HostBackend`'s buffer as a `PinnedHostSlab<'a>` (`attach_pinned_host`).
