@@ -54,30 +54,7 @@ RUN python3 -m venv /opt/vericache/bench-venv \
         "aiohttp" \
     && chmod -R a+rX /opt/vericache/bench-venv
 
-# 3. Pre-populate /opt/vericache/cargo for offline vericache-bench builds.
-RUN set -eu \
-    && WORK="/tmp/vericache-bench-prefetch" \
-    && mkdir -p "$WORK/src" \
-    && printf '%s\n' \
-        '[package]' \
-        'name = "vericache-bench-prefetch"' \
-        'version = "0.1.0"' \
-        'edition = "2024"' \
-        '' \
-        '[dependencies]' \
-        'vstd = { path = "/opt/vericache/verus/source/vstd" }' \
-        'verus_state_machines_macros = { path = "/opt/vericache/verus/source/state_machines_macros" }' \
-        'serde = { version = "1", features = ["derive"] }' \
-        'serde_json = "1"' \
-        'clap = { version = "4", features = ["derive"] }' \
-        'hdrhistogram = "7"' \
-        > "$WORK/Cargo.toml" \
-    && touch "$WORK/src/lib.rs" \
-    && cargo fetch --manifest-path "$WORK/Cargo.toml" \
-    && rm -rf "$WORK" \
-    && chmod -R a+rwX /opt/vericache/cargo
-
-# 4. Upgrade lmcache to 0.5.7.post1 (vllm 0.34.0 pins opentelemetry-api>=1.45.1 while lmcache 0.5.7.post1
+# 3. Upgrade lmcache to 0.5.7.post1 (vllm 0.34.0 pins opentelemetry-api>=1.45.1 while lmcache 0.5.7.post1
 #    declares <=1.40.0 in metadata; runtime is fully compatible) and keep pinned Z3 4.16.0 unshadowed.
 RUN /opt/vericache/bench-venv/bin/uv pip install --no-cache --no-deps \
         --python /opt/vericache/bench-venv/bin/python \
@@ -85,7 +62,7 @@ RUN /opt/vericache/bench-venv/bin/uv pip install --no-cache --no-deps \
     && rm -f /opt/vericache/bench-venv/bin/z3 \
     && chmod -R a+rX /opt/vericache/bench-venv
 
-# 5. Build-time sanity check (no GPU/RDMA hardware required).
+# 4. Build-time sanity check (no GPU/RDMA hardware required).
 RUN rustc --version \
     && cargo --version \
     && verus --version \

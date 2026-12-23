@@ -10,7 +10,6 @@ VeriCache enforces verification integrity through three independent layers execu
 - **Compiler `--no-cheating`**: Enabled on `vericache-core` (`just verify`, `just verify-cvc5`), where Verus itself rejects `assume`, `admit`, `external_body`, `assume_specification`, and check-weakening flags.
   - `vericache-foundation` uses `tokenized_state_machine!`, whose macro expansion triggers Verus's `--no-cheating` syntactic check on macro-generated internals; it is audited by Layer 2 instead.
   - `vericache-transfer` isolates its hardware/network axioms inside the 6 whitelisted `src/*/ffi.rs` files and is audited by Layers 2 and 3.
-  - `vericache-bench` constructs all linear capabilities via `ShardAllocator` / `ShardCapabilityBundle` with zero `Tracked::assume_new()` / `Ghost::assume_new()` calls.
 
 ---
 

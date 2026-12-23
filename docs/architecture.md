@@ -1,11 +1,8 @@
 # Architecture & Memory Model
 
-VeriCache separates pure concurrency math from hardware FFI and storage management across three verified workspace crates plus a zero-`assume_new` benchmark suite:
+VeriCache separates pure concurrency math from hardware FFI and storage management:
 
 ```text
-  vericache-bench        Multi-shard benchmark driver (ShardAllocator / ShardCapabilityBundle, zero assume_new)
-         │
-         ▼
   vericache-core         Hardware-free CacheCore (spec, provenance, timeline, frame, catalog, kernel)
                          + Pluggable backends (host, cuda, nvme, rdma, compose)
                          + LocalEngine<'a> & Multi-Peer DistributedEngine<'a, T>

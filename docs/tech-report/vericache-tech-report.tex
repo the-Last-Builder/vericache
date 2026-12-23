@@ -108,7 +108,7 @@ Existing systems trade away either end-to-end rigor or hardware isolation. High-
 
 \subsection{Three-Layer Architecture and Decoupled Policy}
 
-Figure~\ref{fig:arch} illustrates \VC{}'s three-layer crate hierarchy and exact trust boundary, while Table~\ref{tab:loc} quantifies code size and verification coverage at revision \code{f476bf7}.
+Figure~\ref{fig:arch} illustrates the three-layer crate hierarchy and trust boundary used in the storage microbenchmark evaluation. Table~\ref{tab:loc} quantifies code size and verification coverage at revision \code{f476bf7}.
 
 \begin{figure}[t]
 \centering
@@ -443,6 +443,8 @@ Table~\ref{tab:tcb} enumerates every line of trusted platform code across the 9 
 \section{Hardware Evaluation (Suites 1--5)}
 \label{sec:eval}
 % ============================================================================
+
+The storage benchmark driver, baselines, and harness are available in the repository at revision \code{81cde3734775e7a7898ad2f6d7546aa737dc04e3}.
 
 We evaluate \VC{} on real dual-GPU / ConnectX-7 / NVMe hardware against the latest CUDA-13 compatible releases of two state-of-the-art open-source LLM KV-cache systems across five progressive benchmark suites (178 fine-grained runs in \code{20261122T005007Z}, 6 full 600~GiB cluster runs in \code{20261122T021549Z}, and 160~GiB 4-tier NVMe-pressure cluster runs in \code{s5\_160g\_mc\_native}, \code{s5\_160g\_dual\_nvme}, and \code{s5\_160g\_full}).
 
