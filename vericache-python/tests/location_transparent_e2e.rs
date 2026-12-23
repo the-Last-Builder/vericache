@@ -43,10 +43,10 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 fn temp_nvme_dir(tag: &str) -> PathBuf {
     let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("e2e-nvme")
-        .join(format!("vericache_facade_{tag}_{pid}_{n}"));
+    let root = std::env::var_os("VERICACHE_TEST_NVME_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("e2e-nvme"));
+    let dir = root.join(format!("vericache_facade_{tag}_{pid}_{n}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp nvme dir");
     dir
