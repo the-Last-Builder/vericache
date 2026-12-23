@@ -1,5 +1,10 @@
 #![cfg_attr(verus_only, verifier::loop_isolation(false))]
 use super::*;
+#[cfg(verus_only)]
+use foundation::tracked::knowledge_of;
+#[cfg(verus_only)]
+use transfer_core::transport::slot_matches;
+use transfer_core::transport::Statement;
 
 verus! {
 
@@ -333,6 +338,182 @@ impl CacheCore {
                 f,
             ).active_fenced_leases);
         }
+    }
+
+    /// Authority remains checked out while a peer owns the write capability.
+    pub open spec fn remote_write_pending(&self, handle: WriteHandle) -> bool {
+        &&& handle.frame.0 < self.frames_spec().metas_spec().len()
+        &&& self.frames_spec().meta(handle.frame).state == STATE_INITIALIZING
+        &&& !self.frames_spec().meta(handle.frame).queued()
+        &&& self.frames_spec().frame(handle.frame).token is None
+        &&& self.frames_spec().frame(handle.frame).slot == handle.slot@
+        &&& self.frames_spec().frame(handle.frame).tier == handle.tier
+        &&& self.frames_spec().frame(handle.frame).bound_key == Some(handle.key)
+        &&& self.frames_spec().frame(handle.frame).bound_version == Some(handle.version)
+    }
+
+    /// Publish an initializing frame after hardware revocation and the return
+    /// of its owned token. The received statement accounts for the writer and
+    /// the post-write flush reader independently of local timeline tickets.
+    #[verifier::rlimit(100)]
+    pub fn finish_remote_write(
+        &mut self,
+        handle: WriteHandle,
+        Tracked(tok): Tracked<SlotToken>,
+        Tracked(statement): Tracked<Statement>,
+        Tracked(revoked): Tracked<RevokedMap>,
+        Tracked(binding): Tracked<VersionBinding>,
+        Ghost(cert): Ghost<ValueCertificate>,
+        Tracked(instance): Tracked<&TransferInstance>,
+    )
+        requires
+            old(self).well_formed(),
+            old(self).all_versions_bound(),
+            old(self).remote_write_pending(handle),
+            instance.id() == old(self).instance_id(),
+            statement.valid(instance.id(), old(self).node()),
+            complete_receipts_map(statement.submitted),
+            knowledge_of(old(self).node(), statement.closure()).subset_of(statement.knows.set()),
+            slot_matches(tok, instance.id(), handle.slot@, statement.closure()),
+            slot_frontier(tok).last_writer == Some(cert.writer),
+            cert.slot == handle.slot@,
+            revoked.instance_id() == instance.id(),
+            statement_replica_valid(
+                statement.submitted,
+                statement.succeeded,
+                revoked,
+                statement.facts,
+                cert,
+            ),
+            binding.instance_id() == cluster_version_instance_id(),
+            binding.key() == (handle.version.origin_node as NodeId, handle.version.seq),
+            binding.value() == cert.bytes,
+            handle.version.origin_node != old(self).node_id_spec() || handle.version.seq < old(
+                self,
+            ).next_version_seq_spec() || handle.version.seq >= old(self).version_seq_limit_spec(),
+        ensures
+            final(self).well_formed(),
+            final(self).all_versions_bound(),
+            final(self).spec_spec()@.versions == old(self).spec_spec()@.versions.insert(
+                handle.version,
+                cert.bytes,
+            ),
+            final(self).spec_spec()@.catalog == old(self).spec_spec()@.catalog.insert(
+                handle.key,
+                handle.version,
+            ),
+            final(self).frames_spec().meta(handle.frame).state == STATE_PUBLISHED,
+            final(self).frames_spec().meta(handle.frame).last_write_ticket == Ticket::NONE,
+            final(self).frames_spec().frame(handle.frame).token == Some(tok),
+            final(self).frames_spec().frame(handle.frame).bound_version == Some(handle.version),
+            final(self).frames_spec().frame(handle.frame).cert == Some(cert),
+            final(self).catalog_spec().slot(handle.key, handle.tier.index() as int) == Some(
+                handle.frame,
+            ),
+            final(self).frames_spec().same_layout(&old(self).frames_spec()),
+            final(self).frames_spec().preserves_initializing(
+                &old(self).frames_spec(),
+                Some(handle.frame),
+            ),
+            final(self).frames_spec().preserves_fenced_leases(&old(self).frames_spec()),
+            final(self).node_id_spec() == old(self).node_id_spec(),
+            final(self).instance_id() == old(self).instance_id(),
+            final(self).tiers_spec() == old(self).tiers_spec(),
+            final(self).timelines_spec() == old(self).timelines_spec(),
+            final(self).active_leases_spec() == old(self).active_leases_spec(),
+            final(self).free_lease_slots_spec() == old(self).free_lease_slots_spec(),
+            final(self).kernel_view().extends(old(self).kernel_view()),
+            statement.submitted.map().submap_of(final(self).ledger_spec()@.submitted.map()),
+            write_admitted(slot_frontier(tok), final(self).citations()),
+    {
+        hide(replica_valid);
+        hide(CacheCore::well_formed);
+        self.verify_version_binding(handle.version, Tracked(&binding));
+        let ghost closure = statement.closure();
+        let tracked mut owned = tok;
+        self.merge_peer_statement(
+            Tracked(statement.submitted),
+            Tracked(statement.knows),
+            Tracked(statement.succeeded),
+            Tracked(instance),
+        );
+        self.record_revoked_map(Tracked(revoked));
+        let ghost before_publish = *self;
+        let ghost v = self.kernel_view();
+        let f = handle.frame;
+        proof {
+            assert forall|e| #[trigger]
+                closure.contains(e) implies statement.submitted.dom().contains(e) by {
+                if !statement.facts.contains(e) {
+                    let p = choose|p|
+                        statement.facts.contains(p)
+                            && #[trigger] statement.submitted.map()[p].preds.contains(e);
+                    assert(statement.submitted.dom().contains(p));
+                    assert(statement.submitted.map()[p].preds.subset_of(statement.submitted.dom()));
+                }
+            }
+            reveal(CacheCore::well_formed);
+            reveal(replica_valid);
+            assert(closure.subset_of(self.citations()));
+            assert(statement.facts.subset_of(self.citations()));
+            lemma_statement_valid_in_receiver_ledger(
+                v.ledger,
+                v.node,
+                statement.submitted,
+                statement.succeeded,
+                revoked,
+                statement.facts,
+                cert,
+            );
+            let ghost w = cert.writer;
+            let ghost loc = cert.slot.loc;
+            if exists|e: TransferEvent|
+                v.ledger.submitted.dom().contains(e) && (
+                #[trigger] v.ledger.submitted.map()[e]).access.writes.contains(loc) && e != w
+                    && !v.ledger.submitted.map()[w].preds.contains(e) {
+                let e = choose|e: TransferEvent|
+                    v.ledger.submitted.dom().contains(e) && (
+                    #[trigger] v.ledger.submitted.map()[e]).access.writes.contains(loc) && e != w
+                        && !v.ledger.submitted.map()[w].preds.contains(e);
+                instance.slot_writer_is_latest(w, e, &mut owned, &self.ledger.borrow().submitted);
+                assert(false);
+            }
+            assert forall|h, run|
+                foundation::history::reachable(h) && foundation::value::valid_run(h, run)
+                    && ledger_consistent_with_history(
+                    v.ledger,
+                    v.node,
+                    h,
+                    run,
+                ) implies #[trigger] certificate_valid_in(cert, h, run)
+                && recorded_writer_certified(cert, v.ledger, v.node, h) by {
+                assert(certificate_valid_in(cert, h, run));
+                assert(v.ledger.submitted.map()[w].access.writes.contains(loc)) by {
+                    assert((h.access)(w).writes.contains(loc));
+                }
+                assert forall|e: TransferEvent|
+                    v.ledger.submitted.dom().contains(e) && (#[trigger] (h.access)(
+                        e,
+                    )).writes.contains(loc) && e != w implies (h.happens_before)(e, w) by {
+                    assert(v.ledger.submitted.map()[e].access == (h.access)(e));
+                }
+            }
+            assert(replica_valid(v.ledger, v.node, cert));
+            assert(self.frames.valid_frame(f, v));
+        }
+        self.catalog.publish_frame_with_token(
+            &mut self.frames,
+            f,
+            Tracked(owned),
+            Ticket::NONE,
+            Ghost(cert),
+            Ghost(v),
+        );
+        proof {
+            self.spec = Ghost(Self::service(&self.frames, &self.catalog));
+            self.preserve_after_publish(before_publish, f, handle.key, handle.version, cert, v);
+        }
+        self.register_version_binding(handle.version, Tracked(binding));
     }
 
     /// Return a checked-out `SlotToken` on an aborted/failed write and move the

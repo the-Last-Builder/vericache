@@ -640,7 +640,11 @@ proof fn lemma_statement_replica_valid_monotone(
             let info = sub1.map()[e];
             &&& sub2.dom().contains(e)
             &&& sub2.map()[e] == info
-        } by {}
+        } by {
+            assert(sub1.map().contains_key(e));
+            assert(sub2.map().contains_key(e));
+            assert(sub2.map()[e] == sub1.map()[e]);
+        }
         assert forall|e: TransferEvent|
             e.source.succeeds_on_observe() && #[trigger] facts1.contains(
                 e,
@@ -1277,6 +1281,13 @@ fn append_fetch_entries(queue: &mut Vec<(u64, ObjectKey)>, entries: &[(u64, Obje
     assert(entries@.take(i as int) =~= entries@);
 }
 
+/// Push messages accepted by the peer progress loop, in transport order.
+pub enum PeerPushMessage {
+    Control(ControlPayload),
+    Grant(transfer::transport::Received<VeriCacheAttachment>),
+    Release(transfer::transport::Received<VeriCacheAttachment>),
+}
+
 pub struct PeerSession<'a, T: ByteTransport> {
     pub(crate) rdma: RdmaBackend<'a>,
     pub(crate) channel: Channel<T, VeriCacheAttachment>,
@@ -1290,12 +1301,33 @@ pub struct PeerSession<'a, T: ByteTransport> {
     pub(crate) pending_revoke_notices: Vec<GrantTag>,
     pub(crate) pending_revoke_acks: Vec<GrantTag>,
     pub(crate) pending_reconnect_barriers: Vec<u64>,
+    pub(crate) pending_push_messages: Vec<PeerPushMessage>,
     pub(crate) quarantined_grants: Vec<(GrantTag, u32)>,
     pub(crate) reconnect_epoch: u64,
     pub(crate) peer_reconnect_epoch: u64,
 }
 
 impl<'a, T: ByteTransport> PeerSession<'a, T> {
+    /// Take the next push message received by the progress loop.
+    pub fn take_push_message(&mut self, core: &CacheCore) -> (r: Option<PeerPushMessage>)
+        requires
+            old(self).well_formed(core),
+        ensures
+            final(self).well_formed(core),
+            final(self).rdma_spec() == old(self).rdma_spec(),
+            final(self).channel_spec() == old(self).channel_spec(),
+            final(self).active_grants_spec() == old(self).active_grants_spec(),
+            final(self).pending_inbound_grants_spec() == old(self).pending_inbound_grants_spec(),
+            final(self).pending_outbound_grants_spec() == old(self).pending_outbound_grants_spec(),
+    {
+        let _ = core;
+        if self.pending_push_messages.is_empty() {
+            None
+        } else {
+            Some(self.pending_push_messages.remove(0))
+        }
+    }
+
     pub open(crate) spec fn peer_reconnect_epoch_spec(&self) -> u64 {
         self.peer_reconnect_epoch
     }
@@ -1751,6 +1783,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             pending_revoke_notices: Vec::new(),
             pending_revoke_acks: Vec::new(),
             pending_reconnect_barriers: Vec::new(),
+            pending_push_messages: Vec::new(),
             quarantined_grants: Vec::new(),
             reconnect_epoch: 0,
             peer_reconnect_epoch: 0,
@@ -2020,6 +2053,41 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             Tracked(instance),
         )?;
         Ok(request_id)
+    }
+
+    /// Request a Host DRAM write grant for the selected published version.
+    pub fn send_push_request(
+        &mut self,
+        core: &CacheCore,
+        key: ObjectKey,
+        version: VersionId,
+        Tracked(instance): Tracked<&TransferInstance>,
+    ) -> (r: Result<u64, CoreError>)
+        requires
+            core.well_formed(),
+            old(self).well_formed(core),
+            instance.id() == core.instance_id(),
+        ensures
+            final(self).well_formed(core),
+            final(self).rdma_spec() == old(self).rdma_spec(),
+            final(self).channel_spec().same_session(old(self).channel_spec()),
+            final(self).channel_spec().sent() == old(self).channel_spec().sent(),
+            final(self).channel_spec().received() == old(self).channel_spec().received(),
+            r matches Ok(id) ==> id == old(self).next_request_id_spec(),
+    {
+        if self.next_request_id == u64::MAX {
+            return Err(CoreError::SequenceExhausted);
+        }
+        let request_id = self.next_request_id;
+        self.next_request_id += 1;
+        match self.send_control(
+            core,
+            ControlPayload::PushRequest { request_id, key, version },
+            Tracked(instance),
+        ) {
+            Ok(()) => Ok(request_id),
+            Err(_) => Err(rdma_error(rdma::RdmaError(-1))),
+        }
     }
 
     /// Allocate consecutive request IDs and emit a single fetch notice.
@@ -7421,6 +7489,17 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                         }
                         Ok((true, false))
                     },
+                    Some(payload @ (
+                        ControlPayload::PushRequest { .. }
+                        | ControlPayload::PushReject { .. }
+                        | ControlPayload::WriteRevokeNotice { .. }
+                        | ControlPayload::WriteRevokeAck { .. }
+                    )) => {
+                        if unbind_leases {
+                            self.pending_push_messages.push(PeerPushMessage::Control(payload));
+                        }
+                        Ok((true, false))
+                    },
                     None => Ok((false, false)),
                 }
             },
@@ -7577,7 +7656,18 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     Ok((false, true))
                 }
             },
-            ReceivedFrame::WriteGrant(_) | ReceivedFrame::WriteRelease(_) => Ok((false, false)),
+            ReceivedFrame::WriteGrant(grant) => {
+                if unbind_leases {
+                    self.pending_push_messages.push(PeerPushMessage::Grant(grant));
+                }
+                Ok((true, false))
+            },
+            ReceivedFrame::WriteRelease(release) => {
+                if unbind_leases {
+                    self.pending_push_messages.push(PeerPushMessage::Release(release));
+                }
+                Ok((true, false))
+            },
         }
     }
 
@@ -13255,6 +13345,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         }
         let Tracked(qp_reset) = self.rdma.reset_qp(core)?;
         self.active_grants.clear();
+        self.pending_push_messages.clear();
         self.pending_outbound_grants.clear();
         self.pending_inbound_fetches.clear();
         self.pending_inbound_misses.clear();

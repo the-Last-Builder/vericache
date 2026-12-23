@@ -438,7 +438,7 @@ impl FrameGhost {
             &&& self.token is Some
             &&& self.frontier().last_writer == Some(c.writer)
             &&& c.slot == self.slot && c.bytes.len() == self.slot.slot_len
-            &&& m.last_write_ticket != Ticket::NONE && c.writer == table.events_spec()@[(
+            &&& m.last_write_ticket != Ticket::NONE ==> c.writer == table.events_spec()@[(
                 m.last_write_ticket.timeline_id(),
                 m.last_write_ticket.sequence(),
             )]

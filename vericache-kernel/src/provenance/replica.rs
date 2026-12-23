@@ -19,6 +19,135 @@ pub open spec fn complete_receipts(ledger: KnowledgeLedger) -> bool {
     complete_receipts_map(ledger.submitted)
 }
 
+/// Sender-independent consistency of a transferred `Statement` + `RevokedMap`
+/// with a concrete `(h, run)`. Matches `ledger_consistent_with_history` when
+/// `facts == ledger.citations(node)`.
+pub open spec fn statement_consistent_with_history(
+    submitted: SubmittedMap,
+    succeeded: SucceededMap,
+    revoked: RevokedMap,
+    facts: ISet<TransferEvent>,
+    h: TransferHistory,
+    run: TransferRun,
+) -> bool {
+    &&& forall|e: TransferEvent| #[trigger]
+        submitted.dom().contains(e) ==> {
+            let info = submitted.map()[e];
+            &&& h.events.contains(e)
+            &&& (h.access)(e) == info.access
+            &&& (h.effect)(e) == info.effect
+            &&& (h.read_guards)(e) == info.read_guards
+            &&& forall|p| #[trigger] info.preds.contains(p) == (h.happens_before)(p, e)
+        }
+    &&& forall|k: (SlotLoc, TransferShare)| #[trigger]
+        revoked.dom().contains(k) ==> h.revoked.dom().contains(k) && h.revoked[k]
+            == revoked.map()[k]
+    &&& forall|e: TransferEvent|
+        e.source.succeeds_on_observe() && #[trigger] facts.contains(e) ==> submitted.dom().contains(
+            e,
+        ) && (run.succeeded)(e) && (run.end)(e).is_some()
+    &&& forall|e: TransferEvent|
+        !e.source.succeeds_on_observe() && #[trigger] succeeded.contains(e)
+            ==> submitted.dom().contains(e) && (run.succeeded)(e) && (run.end)(e).is_some()
+}
+
+/// Sender-independent value-certificate validity carried in `VeriCacheAttachment::ReadGrant`.
+pub open spec fn statement_replica_valid(
+    submitted: SubmittedMap,
+    succeeded: SucceededMap,
+    revoked: RevokedMap,
+    facts: ISet<TransferEvent>,
+    cert: ValueCertificate,
+) -> bool {
+    &&& cert.slot.well_formed()
+    &&& cert.bytes.len() == cert.slot.sub_len
+    &&& submitted.dom().contains(cert.writer)
+    &&& facts.contains(cert.writer)
+    &&& ((cert.writer.source.succeeds_on_observe() && facts.contains(cert.writer))
+        || succeeded.contains(cert.writer))
+    &&& facts.subset_of(submitted.dom())
+    &&& (forall|e: TransferEvent| #[trigger] succeeded.contains(e) ==> submitted.dom().contains(e))
+    &&& forall|h, run|
+        foundation::history::reachable(h) && foundation::value::valid_run(h, run)
+            && statement_consistent_with_history(submitted, succeeded, revoked, facts, h, run)
+            ==> #[trigger] certificate_valid_in(cert, h, run)
+}
+
+/// Receiver-side bridge: after merging the peer's `submitted`, `knows`, `succeeded`,
+/// and `revoked` into `receiver_ledger`, `certificate_valid_in(cert, h, run)` holds
+/// for every `(h, run)` consistent with `receiver_ledger`.
+pub proof fn lemma_statement_valid_in_receiver_ledger(
+    receiver_ledger: KnowledgeLedger,
+    receiver_node: NodeId,
+    submitted: SubmittedMap,
+    succeeded: SucceededMap,
+    revoked: RevokedMap,
+    facts: ISet<TransferEvent>,
+    cert: ValueCertificate,
+)
+    requires
+        statement_replica_valid(submitted, succeeded, revoked, facts, cert),
+        submitted.map().submap_of(receiver_ledger.submitted.map()),
+        revoked_submap(revoked, receiver_ledger.revoked),
+        succeeded.dom().subset_of(receiver_ledger.succeeded.dom()),
+        facts.subset_of(receiver_ledger.citations(receiver_node)),
+    ensures
+        forall|h, run|
+            foundation::history::reachable(h) && foundation::value::valid_run(h, run)
+                && ledger_consistent_with_history(receiver_ledger, receiver_node, h, run)
+                ==> #[trigger] certificate_valid_in(cert, h, run),
+{
+    assert forall|h, run|
+        foundation::history::reachable(h) && foundation::value::valid_run(h, run)
+            && ledger_consistent_with_history(
+            receiver_ledger,
+            receiver_node,
+            h,
+            run,
+        ) implies #[trigger] certificate_valid_in(cert, h, run) by {
+        assert forall|e: TransferEvent| #[trigger] submitted.dom().contains(e) implies {
+            let info = submitted.map()[e];
+            &&& h.events.contains(e)
+            &&& (h.access)(e) == info.access
+            &&& (h.effect)(e) == info.effect
+            &&& (h.read_guards)(e) == info.read_guards
+            &&& forall|p| #[trigger] info.preds.contains(p) == (h.happens_before)(p, e)
+        } by {
+            assert(receiver_ledger.submitted.dom().contains(e));
+            assert(receiver_ledger.submitted.map()[e] == submitted.map()[e]);
+        }
+        assert forall|k: (SlotLoc, TransferShare)| #[trigger]
+            revoked.dom().contains(k) implies h.revoked.dom().contains(k) && h.revoked[k]
+            == revoked.map()[k] by {
+            assert(receiver_ledger.revoked.dom().contains(k));
+            assert(receiver_ledger.revoked.map()[k] == revoked.map()[k]);
+        }
+        assert forall|e: TransferEvent|
+            e.source.succeeds_on_observe() && #[trigger] facts.contains(
+                e,
+            ) implies submitted.dom().contains(e) && (run.succeeded)(e) && (run.end)(
+            e,
+        ).is_some() by {
+            assert(submitted.dom().contains(e));
+            assert(receiver_ledger.submitted.dom().contains(e));
+            assert(receiver_ledger.citations(receiver_node).contains(e));
+            assert(crate::provenance::event_succeeded(receiver_ledger, receiver_node, e));
+        }
+        assert forall|e: TransferEvent|
+            !e.source.succeeds_on_observe() && #[trigger] succeeded.contains(
+                e,
+            ) implies submitted.dom().contains(e) && (run.succeeded)(e) && (run.end)(
+            e,
+        ).is_some() by {
+            assert(submitted.dom().contains(e));
+            assert(receiver_ledger.submitted.dom().contains(e));
+            assert(receiver_ledger.succeeded.contains(e));
+            assert(crate::provenance::event_succeeded(receiver_ledger, receiver_node, e));
+        }
+        assert(statement_consistent_with_history(submitted, succeeded, revoked, facts, h, run));
+    }
+}
+
 /// The slot's certified writer is still the latest recorded writer on this shard.
 pub open spec fn recorded_writer_certified(
     cert: ValueCertificate,

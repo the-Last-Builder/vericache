@@ -612,12 +612,14 @@ impl<'a> WindowPool<'a> {
             old(self).slots[i as int].generation == generation,
             old(self).slots[i as int].state is Binding || old(
                 self,
-            ).slots[i as int].state is Invalidating,
+            ).slots[i as int].state is Invalidating || (old(self).slots[i as int].state is Bound
+                && (old(self).slots[i as int].window matches Some(w) && w.state() is Bound
+                && w.state()->Bound_access == rdma::RemoteAccess::ReadWrite)),
             old(self).slots[i as int].window matches Some(w) && w.consistent() && (
-            w.state() is Binding || w.state() is Invalidating) && qp_reset.matches_qp(
-                w.state().binding().qp_id,
-                w.node(),
-            ) && (w.state() is Invalidating ==> (w.state()->Invalidating_share matches Some(s)
+            w.state() is Binding || w.state() is Invalidating || (w.state() is Bound
+                && w.state()->Bound_access == rdma::RemoteAccess::ReadWrite))
+                && qp_reset.matches_qp(w.state().binding().qp_id, w.node()) && (
+            w.state() is Invalidating ==> (w.state()->Invalidating_share matches Some(s)
                 ==> returned matches Some(r) && r.share() == s && r.instance_id()
                 == w.state()->Invalidating_instance_id && r.loc()
                 == w.state()->Invalidating_slot.loc)),

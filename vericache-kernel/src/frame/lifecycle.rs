@@ -396,12 +396,20 @@ impl FrameTable {
             !old(self).meta(f).queued(),
             old(self).frame(f).binding(old(self).meta(f), &v.timelines),
             old(self).frame(f).authority(old(self).meta(f), v.id()),
-            old(self).frame(f).completed_writes(cert),
+            old(self).frame(f).token matches Some(tok) && tok.value() is Owned && slot_frontier(
+                tok,
+            ).last_writer == Some(cert.writer) && if writer == Ticket::NONE {
+                write_admitted(slot_frontier(tok), v.ledger.citations(v.node))
+            } else {
+                slot_frontier(tok).readers.is_empty()
+            },
             cert.slot == old(self).frame(f).slot,
             cert.bytes.len() == cert.slot.slot_len,
-            v.timelines.issued(writer.timeline_id(), writer.sequence()),
-            writer != Ticket::NONE,
-            cert.writer == v.timelines.events_spec()@[(writer.timeline_id(), writer.sequence())],
+            writer != Ticket::NONE ==> v.timelines.issued(writer.timeline_id(), writer.sequence())
+                && cert.writer == v.timelines.events_spec()@[(
+                writer.timeline_id(),
+                writer.sequence(),
+            )],
             old(self).frame(f).tier.valid(old(self).num_tiers),
             cert.slot.loc.node == v.node,
             cert.slot.slot_len == old(self).tier_frame_size(old(self).frame(f).tier),
@@ -432,6 +440,7 @@ impl FrameTable {
             final(self).meta(f).state == STATE_PUBLISHED,
             final(self).frame(f).cert == Some(cert),
             final(self).meta(f).last_write_ticket == writer,
+            final(self).meta(f).active_fenced_leases == old(self).meta(f).active_fenced_leases,
     {
         proof {
             self.versions = Ghost(
@@ -471,13 +480,19 @@ impl FrameTable {
                 ==> old(self).versions_spec()@[old(self).frame(f).bound_version->Some_0]
                 == cert.bytes,
             slot_is_owned(tok, v.id(), old(self).frame(f).slot.loc),
-            slot_frontier(tok).readers.is_empty(),
             slot_frontier(tok).last_writer == Some(cert.writer),
+            if writer == Ticket::NONE {
+                write_admitted(slot_frontier(tok), v.ledger.citations(v.node))
+            } else {
+                slot_frontier(tok).readers.is_empty()
+            },
             cert.slot == old(self).frame(f).slot,
             cert.bytes.len() == cert.slot.slot_len,
-            v.timelines.issued(writer.timeline_id(), writer.sequence()),
-            writer != Ticket::NONE,
-            cert.writer == v.timelines.events_spec()@[(writer.timeline_id(), writer.sequence())],
+            writer != Ticket::NONE ==> v.timelines.issued(writer.timeline_id(), writer.sequence())
+                && cert.writer == v.timelines.events_spec()@[(
+                writer.timeline_id(),
+                writer.sequence(),
+            )],
         ensures
             final(self).num_tiers == old(self).num_tiers,
             final(self).frame_size == old(self).frame_size,
@@ -508,6 +523,7 @@ impl FrameTable {
             final(self).meta(f).state == STATE_PUBLISHED,
             final(self).frame(f).cert == Some(cert),
             final(self).meta(f).last_write_ticket == writer,
+            final(self).meta(f).active_fenced_leases == old(self).meta(f).active_fenced_leases,
     {
         proof {
             assert(old(self).valid_frame(f, v));

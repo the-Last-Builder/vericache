@@ -133,8 +133,8 @@ pub trait ChannelAttachment: Sized {
             m == Self::protocol_magic(),
     ;
 
-    /// `frontier` is the ghost frontier of the share carried with a READ grant
-    /// or release (`None` for frames without a share).
+    /// `frontier` describes the share in a READ grant or release, or the
+    /// owned slot in a WRITE grant or release.
     open spec fn valid(
         &self,
         id: InstanceId,
@@ -151,7 +151,16 @@ pub trait ChannelAttachment: Sized {
     }
 }
 
-/// Ghost frontier of an optional share, as passed to `ChannelAttachment::valid`.
+/// Ghost frontier of the authority carried by a grant or release.
+pub open spec fn attachment_frontier(share: Option<ShareCap>, slot: Option<SlotToken>) -> Option<
+    Frontier<TransferDomain>,
+> {
+    match slot {
+        Some(tok) => Some(slot_frontier(tok)),
+        None => share_frontier(share),
+    }
+}
+
 pub open spec fn share_frontier(share: Option<ShareCap>) -> Option<Frontier<TransferDomain>> {
     match share {
         Some(sh) => Some(sh.frontier()),

@@ -638,13 +638,19 @@ impl Catalog {
                 ==> old(frames).versions_spec()@[old(frames).frame(f).bound_version.unwrap()]
                 == cert.bytes,
             slot_is_owned(tok, v.id(), old(frames).frame(f).slot.loc),
-            slot_frontier(tok).readers.is_empty(),
             slot_frontier(tok).last_writer == Some(cert.writer),
+            if ticket == Ticket::NONE {
+                write_admitted(slot_frontier(tok), v.ledger.citations(v.node))
+            } else {
+                slot_frontier(tok).readers.is_empty()
+            },
             cert.slot == old(frames).frame(f).slot,
             cert.bytes.len() == cert.slot.slot_len,
-            v.timelines.issued(ticket.timeline_id(), ticket.sequence()),
-            ticket != Ticket::NONE,
-            cert.writer == v.timelines.events_spec()@[(ticket.timeline_id(), ticket.sequence())],
+            ticket != Ticket::NONE ==> v.timelines.issued(ticket.timeline_id(), ticket.sequence())
+                && cert.writer == v.timelines.events_spec()@[(
+                ticket.timeline_id(),
+                ticket.sequence(),
+            )],
             event_succeeded(v.ledger, v.node, cert.writer),
             forall|h, run|
                 reachable(h) && valid_run(h, run) && ledger_consistent_with_history(
@@ -668,6 +674,7 @@ impl Catalog {
                 ..old(frames).frame(f)
             }),
             final(frames).preserves_initializing(old(frames), Some(f)),
+            final(frames).preserves_fenced_leases(old(frames)),
             forall|g: FrameId|
                 g != f && g.0 < old(frames).metas_spec().len() ==> (#[trigger] final(frames).frame(
                     g,
@@ -684,6 +691,7 @@ impl Catalog {
             final(self).well_formed(final(frames)),
             final(frames).consistent(v),
             final(frames).meta(f).state == STATE_PUBLISHED,
+            final(frames).meta(f).last_write_ticket == ticket,
             final(frames).frame(f).cert == Some(cert),
             final(self).slot(
                 old(frames).frame(f).bound_key.unwrap(),
@@ -719,10 +727,22 @@ impl Catalog {
             );
         }
         frames.publish_with_token(f, Tracked(tok), ticket, Ghost(cert), Ghost(v));
+        let ghost published = *frames;
         proof {
             self.begin_publication(*old(frames), *frames, f);
         }
         self.link_published_frame(frames, f, key, tier, version, Ghost(v));
+        proof {
+            assert forall|g: FrameId| g.0 < old(frames).metas.len() implies {
+                &&& (#[trigger] frames.frame(g)).fenced_shares == old(frames).frame(g).fenced_shares
+                &&& frames.meta(g).active_fenced_leases == old(frames).meta(g).active_fenced_leases
+            } by {
+                assert(published.frame(g).fenced_shares == old(frames).frame(g).fenced_shares);
+                assert(published.meta(g).active_fenced_leases == old(frames).meta(
+                    g,
+                ).active_fenced_leases);
+            }
+        }
     }
 
     proof fn begin_publication(&self, before: FrameTable, after: FrameTable, f: FrameId)

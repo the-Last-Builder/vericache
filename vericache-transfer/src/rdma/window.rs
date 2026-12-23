@@ -435,7 +435,7 @@ pub fn revoke_read_share_on_reset_qp<'a>(
     Ok(perform_revocation(host, Tracked(instance), Ghost(share), Tracked(lent), evidence))
 }
 
-/// Deallocate a `Binding` or cooperative `Invalidating` window once its QP has been reset.
+/// Destroy a write grant, or clean up a pending bind or invalidation, after QP reset.
 pub fn dealloc_window_on_reset_qp<'a>(
     mw: MemoryWindow<'a>,
     Tracked(qp_reset): Tracked<&QpResetWitness>,
@@ -446,7 +446,8 @@ pub fn dealloc_window_on_reset_qp<'a>(
 >)
     requires
         mw.consistent(),
-        mw.state() is Binding || mw.state() is Invalidating,
+        mw.state() is Binding || mw.state() is Invalidating || (mw.state() is Bound
+            && mw.state()->Bound_access == RemoteAccess::ReadWrite),
         qp_reset.matches_qp(mw.state().binding().qp_id, mw.node()),
         mw.state() is Invalidating ==> ({
             let s = mw.state();

@@ -330,6 +330,47 @@ impl<T: ByteTransport, M: ChannelAttachment> Channel<T, M> {
         }
     }
 
+    fn send_with_slot_and_extra(
+        &mut self,
+        h: Header,
+        user: &[u8],
+        Tracked(a): Tracked<Attachment<M>>,
+    ) -> (r: Result<(), (ChannelError<T::Error>, Tracked<Option<(SlotToken, M)>>)>)
+        requires
+            a.valid(old(self).id(), old(self).local()),
+            a.header == h,
+            a.user == user@,
+            a.slot is Some,
+            a.extra is Some,
+            h.grant() ==> !old(self).sent().contains_key(h.tag),
+            !h.grant() && h.op < NOTICE ==> old(self).received().contains_key(h.tag) && old(
+                self,
+            ).received()[h.tag] == a.kind->Some_0,
+        ensures
+            Self::send_preserved(*old(self), *final(self), r, (a.slot->Some_0, a.extra->Some_0)),
+            final(self).sent() == (if r.is_ok() && h.grant() {
+                old(self).sent().insert(h.tag, a.kind->Some_0)
+            } else {
+                old(self).sent()
+            }),
+            final(self).received() == (if r.is_ok() && !h.grant() && h.op < NOTICE {
+                old(self).received().remove(h.tag)
+            } else {
+                old(self).received()
+            }),
+    {
+        match self.send(h, user, Tracked(a)) {
+            Ok(()) => Ok(()),
+            Err((err, _ret)) => {
+                let tracked recovered = match _ret.get() {
+                    Some(att) => Some((att.slot.tracked_unwrap(), att.extra.tracked_unwrap())),
+                    None => None,
+                };
+                Err((err, Tracked(recovered)))
+            },
+        }
+    }
+
     fn send_with_extra(&mut self, h: Header, user: &[u8], Tracked(a): Tracked<Attachment<M>>) -> (r:
         Result<(), (ChannelError<T::Error>, Tracked<Option<M>>)>)
         requires
@@ -533,7 +574,7 @@ impl<T: ByteTransport, M: ChannelAttachment> Channel<T, M> {
                 received.user_bytes@,
                 received.kind@,
                 received.capability,
-                share_frontier(received.share@),
+                attachment_frontier(received.share@, received.slot@),
                 orig_s,
             ));
         }
@@ -717,7 +758,7 @@ impl<T: ByteTransport, M: ChannelAttachment> Channel<T, M> {
                 v.user_bytes@,
                 v.kind@,
                 v.capability,
-                share_frontier(v.share@),
+                attachment_frontier(v.share@, v.slot@),
                 s,
             )
         &&& if grant {
@@ -1046,6 +1087,111 @@ impl<T: ByteTransport, M: ChannelAttachment> Channel<T, M> {
             extra: Some(extra),
         };
         self.send_with_share_and_extra(h, user, Tracked(a))
+    }
+
+    pub fn send_remote_write_grant_with(
+        &mut self,
+        tag: GrantTag,
+        cap: &RemoteCapability,
+        user: &[u8],
+        Tracked(s): Tracked<Statement>,
+        Tracked(slot): Tracked<SlotToken>,
+        Tracked(extra): Tracked<M>,
+    ) -> (r: Result<(), (ChannelError<T::Error>, Tracked<Option<(SlotToken, M)>>)>)
+        requires
+            s.valid(old(self).id(), old(self).local()),
+            cap.well_formed(),
+            cap.slot_ref().loc.node == old(self).local(),
+            cap.access() == RemoteAccess::ReadWrite,
+            !old(self).sent().contains_key(tag),
+            slot_matches(slot, old(self).id(), cap.slot_ref(), s.closure()),
+            extra.valid(
+                old(self).id(),
+                old(self).local(),
+                3,
+                tag,
+                user@,
+                Some(GrantKind::OwnedSlot { slot: cap.slot_ref() }),
+                Some(*cap),
+                Some(slot_frontier(slot)),
+                s,
+            ),
+        ensures
+            Self::send_preserved(*old(self), *final(self), r, (slot, extra)),
+            final(self).sent() == (if r.is_ok() {
+                old(self).sent().insert(tag, GrantKind::OwnedSlot { slot: cap.slot_ref() })
+            } else {
+                old(self).sent()
+            }),
+            final(self).received() == old(self).received(),
+    {
+        let (addr, len, rkey) = cap.wire_fields();
+        let h = Header { op: WRITE_GRANT, tag, addr, len, rkey };
+        let tracked a = Attachment {
+            endpoint: None,
+            header: h,
+            user: user@,
+            kind: Some(GrantKind::OwnedSlot { slot: cap.slot_ref() }),
+            cap: Some(*cap),
+            statement: s,
+            slot: Some(slot),
+            share: None,
+            extra: Some(extra),
+        };
+        self.send_with_slot_and_extra(h, user, Tracked(a))
+    }
+
+    pub fn send_remote_write_release_with(
+        &mut self,
+        tag: GrantTag,
+        user: &[u8],
+        Tracked(s): Tracked<Statement>,
+        Tracked(slot): Tracked<SlotToken>,
+        Tracked(extra): Tracked<M>,
+    ) -> (r: Result<(), (ChannelError<T::Error>, Tracked<Option<(SlotToken, M)>>)>)
+        requires
+            s.valid(old(self).id(), old(self).local()),
+            old(self).received().contains_key(tag),
+            old(self).received()[tag] is OwnedSlot,
+            slot_matches(
+                slot,
+                old(self).id(),
+                old(self).received()[tag]->OwnedSlot_slot,
+                s.closure(),
+            ),
+            extra.valid(
+                old(self).id(),
+                old(self).local(),
+                4,
+                tag,
+                user@,
+                Some(old(self).received()[tag]),
+                None,
+                Some(slot_frontier(slot)),
+                s,
+            ),
+        ensures
+            Self::send_preserved(*old(self), *final(self), r, (slot, extra)),
+            final(self).sent() == old(self).sent(),
+            final(self).received() == (if r.is_ok() {
+                old(self).received().remove(tag)
+            } else {
+                old(self).received()
+            }),
+    {
+        let h = Header { op: WRITE_RELEASE, tag, addr: 0, len: 0, rkey: 0 };
+        let tracked a = Attachment {
+            endpoint: None,
+            header: h,
+            user: user@,
+            kind: Some(self.received()[tag]),
+            cap: None,
+            statement: s,
+            slot: Some(slot),
+            share: None,
+            extra: Some(extra),
+        };
+        self.send_with_slot_and_extra(h, user, Tracked(a))
     }
 
     pub fn send_notice_with(

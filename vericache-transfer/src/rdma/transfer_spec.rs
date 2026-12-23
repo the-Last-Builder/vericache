@@ -381,7 +381,8 @@ impl<'a> QueuePair<'a> {
             effect,
             preds: before.transfer_ordered(fence, infos, cited),
         })
-        &&& self.ready() && self.source().node() == before.source().node() && self.source().id()
+        &&& self.ready() && self.source().well_formed()
+        &&& self.source().node() == before.source().node() && self.source().id()
             == before.source().id() && self.source().source() == before.source().source()
             && self.source().next_seq() == before.source().next_seq() + 1 && self.peer()
             == before.peer() && self.cq_id() == before.cq_id() && self.pd_id() == before.pd_id()

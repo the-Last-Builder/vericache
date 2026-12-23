@@ -41,3 +41,7 @@ required-features = ["cuda", "rdma"]
 [[test]]
 name = "rdma_batch_protocol"
 required-features = ["rdma"]
+
+[[test]]
+name = "rdma_write_e2e"
+required-features = ["rdma"]

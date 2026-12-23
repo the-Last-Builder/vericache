@@ -3104,6 +3104,57 @@ impl<'a, T: ByteTransport, D: DeviceBackend<'a>> DistributedEngine<'a, T, D> {
         res
     }
 
+    /// Request a write grant from the Decode peer for this key and version.
+    pub fn send_push_request_to(
+        &mut self,
+        peer_idx: usize,
+        key: ObjectKey,
+        version: VersionId,
+        Tracked(instance): Tracked<&TransferInstance>,
+    ) -> (r: Result<u64, CoreError>)
+        requires
+            old(self).well_formed(),
+            instance.id() == old(self).core_spec().instance_id(),
+        ensures
+            final(self).well_formed(),
+            final(self).core_spec() == old(self).core_spec(),
+            final(self).host_spec() == old(self).host_spec(),
+            final(self).device_spec() == old(self).device_spec(),
+            final(self).nvme_spec() == old(self).nvme_spec(),
+            final(self).peers_spec()@.len() == old(self).peers_spec()@.len(),
+            final(self).peers_spec()@[peer_idx as int].rdma_spec() == old(
+                self,
+            ).peers_spec()@[peer_idx as int].rdma_spec(),
+            forall|j: int|
+                0 <= j < old(self).peers_spec()@.len() && j != peer_idx as int ==> (
+                #[trigger] final(self).peers_spec()@[j]) == old(self).peers_spec()@[j],
+    {
+        if peer_idx >= self.peers.len() {
+            return Err(CoreError::InvalidArgument);
+        }
+        self.peers[peer_idx].send_push_request(&self.core, key, version, Tracked(instance))
+    }
+
+    /// Take a push message buffered by `poll_peer_progress`.
+    pub fn take_peer_push_message(&mut self, peer_idx: usize) -> (r: Result<
+        Option<crate::backends::rdma::peer::PeerPushMessage>,
+        CoreError,
+    >)
+        requires
+            old(self).well_formed(),
+        ensures
+            final(self).well_formed(),
+            final(self).core_spec() == old(self).core_spec(),
+            final(self).host_spec() == old(self).host_spec(),
+            final(self).device_spec() == old(self).device_spec(),
+            final(self).nvme_spec() == old(self).nvme_spec(),
+    {
+        if peer_idx >= self.peers.len() {
+            return Err(CoreError::InvalidArgument);
+        }
+        Ok(self.peers[peer_idx].take_push_message(&self.core))
+    }
+
     pub fn poll_peer_progress(
         &mut self,
         peer_idx: usize,

@@ -784,10 +784,12 @@ impl FrameTable {
             }
         }
         assert(a.valid_ticket(m.ticket(4)));
-        if let Some(c) = g.cert {
-            let k = m.last_write_ticket;
-            assert(a.issued(k.timeline_id(), k.sequence()));
-            assert(b.events_spec()@[(k.timeline_id(), k.sequence())] == c.writer);
+        if m.last_write_ticket != Ticket::NONE {
+            if let Some(c) = g.cert {
+                let k = m.last_write_ticket;
+                assert(a.issued(k.timeline_id(), k.sequence()));
+                assert(b.events_spec()@[(k.timeline_id(), k.sequence())] == c.writer);
+            }
         }
         assert(g.binding(m, &b));
         assert(g.authority(m, v.id()));

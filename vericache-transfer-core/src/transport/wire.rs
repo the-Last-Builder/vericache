@@ -312,7 +312,7 @@ impl<M: ChannelAttachment> Attachment<M> {
                 self.user,
                 self.kind,
                 self.cap,
-                share_frontier(self.share),
+                attachment_frontier(self.share, self.slot),
                 self.statement,
             )
         }

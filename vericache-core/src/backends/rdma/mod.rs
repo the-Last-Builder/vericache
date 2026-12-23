@@ -24,6 +24,7 @@ pub mod poll;
 #[cfg(verus_only)]
 pub mod proofs;
 pub mod protocol;
+pub mod push;
 pub mod pull;
 pub mod revoke;
 pub mod unbind;
