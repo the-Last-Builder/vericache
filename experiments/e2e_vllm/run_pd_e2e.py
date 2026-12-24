@@ -629,7 +629,13 @@ async def cold_oracles(cluster: Cluster, session: aiohttp.ClientSession, rows: l
         cluster.stop("cold")
 
 
-def decode_hit_check(deltas: list[dict], expected_prompt_tokens: int, expected_external: int) -> dict:
+def decode_hit_check(
+    deltas: list[dict],
+    expected_prompt_tokens: int,
+    expected_external: int,
+    *,
+    allow_zero_copy_hbm_hit: bool = False,
+) -> dict:
     sources = {"external_kv_transfer": 0, "local_cache_hit": 0, "local_compute": 0}
     seen = set()
     preemptions = 0
@@ -646,16 +652,31 @@ def decode_hit_check(deltas: list[dict], expected_prompt_tokens: int, expected_e
         prompt_tokens += totals.get("vllm:prompt_tokens_total", 0)
     expected_tail = expected_prompt_tokens - expected_external
     # With block-aligned prefix sharing, vLLM still runs the prompt tail to
-    # produce logits for the first generated token.
+    # produce logits for the first generated token. In unified-HBM GDR mode,
+    # Prefill writes directly into Decode's VeriCache HBM slab so fresh prompts
+    # hit zero-copy as local_cache_hit with zero H2D transfer and zero recompute.
+    delivered = (
+        sources["external_kv_transfer"] + sources["local_cache_hit"]
+        if allow_zero_copy_hbm_hit
+        else sources["external_kv_transfer"]
+    )
     passed = (
-        seen == sources.keys() and prompt_tokens == expected_prompt_tokens and preemptions == 0
-        and sources == {"external_kv_transfer": expected_external,
-                        "local_cache_hit": 0, "local_compute": expected_tail}
+        seen == sources.keys()
+        and prompt_tokens == expected_prompt_tokens
+        and preemptions == 0
+        and delivered == expected_external
+        and sources["local_compute"] == expected_tail
+        and (allow_zero_copy_hbm_hit or sources["local_cache_hit"] == 0)
     )
     return dict(
-        passed=passed, expected_external_tokens=expected_external, expected_tail_tokens=expected_tail,
-        decode_prompt_tokens=prompt_tokens, preemptions=preemptions, **sources,
-        decode_hit_rate=sources["external_kv_transfer"] / expected_external,
+        passed=passed,
+        expected_external_tokens=expected_external,
+        expected_tail_tokens=expected_tail,
+        decode_prompt_tokens=prompt_tokens,
+        preemptions=preemptions,
+        **sources,
+        delivered_prefix_tokens=delivered,
+        decode_hit_rate=delivered / expected_external,
         recomputed_prefix_tokens=max(0, sources["local_compute"] - expected_tail),
     )
 
@@ -676,8 +697,13 @@ async def smoke(cluster: Cluster, session: aiohttp.ClientSession, vocab: list[in
     after = await cluster.snapshot(session)
     delta = replayer.snapshot_delta(before, after)
     eligible = ((length - 1) // args.block_size) * args.block_size
-    hit_check = decode_hit_check([delta["nodes"][s.node.node_id]["vllm"] for s in cluster.decode],
-                                 len(rows) * length, len(rows) * eligible)
+    allow_hbm_hit = args.system in ("vericache_gdr", "vericache_auto")
+    hit_check = decode_hit_check(
+        [delta["nodes"][s.node.node_id]["vllm"] for s in cluster.decode],
+        len(rows) * length,
+        len(rows) * eligible,
+        allow_zero_copy_hbm_hit=allow_hbm_hit,
+    )
     cluster.report.update(after=after, delta=delta, decode_hit_check=hit_check,
                           router_stats=await cluster.stats(session))
     if not all(result["exact"] for result in exactness) or not hit_check["passed"]:
@@ -791,8 +817,12 @@ async def verify_recovery(cluster: Cluster, session: aiohttp.ClientSession, cold
             metrics_after = await replayer.scrape_vllm_metrics(session, decode_url)
             block_size = cluster.args.block_size
             eligible = (row["input_tokens"] - 1) // block_size * block_size
-            evidence = decode_hit_check([numeric_delta(metrics_before, metrics_after)],
-                                        row["input_tokens"], eligible)
+            evidence = decode_hit_check(
+                [numeric_delta(metrics_before, metrics_after)],
+                row["input_tokens"],
+                eligible,
+                allow_zero_copy_hbm_hit=cluster.args.system in ("vericache_gdr", "vericache_auto"),
+            )
             record["decode_hit_check"] = evidence
             same_peer |= evidence["passed"]
     if not same_peer:
