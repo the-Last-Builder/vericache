@@ -42,7 +42,7 @@ use crate::policy::{
 };
 use crate::runtime::{
     BatchReadSource, CacheError, CacheStats, GpuConfig, NvmeConfig, ObjectKey, PeerLink, RdmaConfig,
-    StorageConfig, TcpTransport, TierKind, VeriCache,
+    PushMode, StorageConfig, TcpTransport, TierKind, VeriCache,
 };
 
 thread_local! {
@@ -221,6 +221,7 @@ struct OwnedConfig {
     storage: StorageConfig,
     peers: Vec<OwnedPeerSpec>,
     gpu_device_id: i32,
+    reserve_hbm_null: bool,
 }
 
 /// Paged multi-layer GPU KV tensor layout descriptor.
@@ -374,7 +375,13 @@ enum LowCommand {
     PushBatch {
         keys: Vec<ObjectKey>,
         peer_node_id: u64,
+        mode: PushMode,
+        wait_published: bool,
         reply: Sender<Result<usize, String>>,
+    },
+    Hbm {
+        operation: HbmCommand,
+        reply: Sender<Result<HbmReply, String>>,
     },
     RevokeWrites {
         peer_node_id: u64,
@@ -388,6 +395,58 @@ enum LowCommand {
     Shutdown {
         reply: Sender<Result<(), String>>,
     },
+}
+
+enum HbmCommand {
+    SlabInfo,
+    ReserveNull,
+    Acquire(usize),
+    Commit(Vec<u32>, Vec<ObjectKey>, usize, bool),
+    Pin(Vec<u32>),
+    Release(Vec<u32>, usize),
+    Lookup(Vec<ObjectKey>),
+    FreeCount,
+    ResetPrefix,
+}
+
+enum HbmReply {
+    SlabInfo(usize, usize, u32, u32),
+    Blocks(Vec<u32>),
+    Count(usize),
+    Done,
+}
+
+fn execute_hbm<E: EvictionPolicy, P: TieringPolicy, R: PeerRoutingPolicy>(
+    cache: &mut VeriCache<'_, TcpTransport, E, P, R>,
+    command: HbmCommand,
+) -> Result<HbmReply, String> {
+    let sync = |stream| DeviceCopyBackend::stream_synchronize(stream)
+        .map_err(|code| format!("CUDA stream synchronization failed ({code})"));
+    let reply = match command {
+        HbmCommand::SlabInfo => {
+            let (base, size, count, first) = cache.device_slab_info()
+                .ok_or("device slab is unavailable")?;
+            return Ok(HbmReply::SlabInfo(base, size, count, first.0));
+        }
+        HbmCommand::ReserveNull => cache.reserve_hbm_null_frame().map(|_| HbmReply::Done),
+        HbmCommand::Acquire(count) => cache.hbm_acquire_batch(count).map(HbmReply::Blocks),
+        HbmCommand::Commit(blocks, keys, stream, keep_pinned) => {
+            sync(stream)?;
+            cache.hbm_commit_batch(&blocks, &keys, keep_pinned).map(HbmReply::Count)
+        }
+        HbmCommand::Pin(blocks) => cache.hbm_pin_batch(&blocks).map(HbmReply::Count),
+        HbmCommand::Release(blocks, stream) => {
+            sync(stream)?;
+            cache.hbm_release_batch(&blocks).map(|()| HbmReply::Done)
+        }
+        HbmCommand::Lookup(keys) => cache.hbm_lookup_blocks(&keys).map(HbmReply::Blocks),
+        HbmCommand::FreeCount => cache.hbm_free_count().map(HbmReply::Count),
+        HbmCommand::ResetPrefix => {
+            sync(0)?;
+            cache.reset_hbm_prefix_cache().map(|()| HbmReply::Done)
+        }
+    };
+    reply.map_err(|error| error.to_string())
 }
 
 enum NextWork {
@@ -1134,6 +1193,13 @@ fn worker_loop(
         peer_links,
         policy,
         |cache| {
+            if cfg.reserve_hbm_null {
+                // Protect block 0 before the first inbound peer poll.
+                cache.reserve_hbm_null_frame()?;
+                DeviceCopyBackend::stream_synchronize(0).map_err(|code| {
+                    CacheError::Init(format!("initial CUDA slab synchronization failed ({code})"))
+                })?;
+            }
             #[cfg(feature = "cuda")]
             let mut gpu_io = if cache.engine().gpu_tier().is_some() {
                 let stream = cache.create_gpu_stream()?;
@@ -1935,11 +2001,22 @@ fn worker_loop(
                             let _ = reply
                                 .send(cache.evict_from_tier(key, tier).map_err(|e| e.to_string()));
                         }
-                        LowCommand::PushBatch { keys, peer_node_id, reply } => {
+                        LowCommand::PushBatch { keys, peer_node_id, mode, wait_published, reply } => {
                             let result = cache.engine().find_peer_index(peer_node_id)
                                 .ok_or_else(|| format!("unknown peer node {peer_node_id}"))
-                                .and_then(|peer| cache.push_batch_to_peer(peer, &keys)
-                                    .map_err(|e| e.to_string()));
+                                .and_then(|peer| {
+                                    let result = if wait_published {
+                                        cache.push_batch_to_peer(peer, &keys, mode)
+                                    } else {
+                                        cache.push_dram_batch_legacy(peer, &keys)
+                                    };
+                                    result.map_err(|e| e.to_string())
+                                });
+                            stats_mirror.sync_from(cache.stats());
+                            let _ = reply.send(result);
+                        }
+                        LowCommand::Hbm { operation, reply } => {
+                            let result = execute_hbm(cache, operation);
                             stats_mirror.sync_from(cache.stats());
                             let _ = reply.send(result);
                         }
@@ -2046,6 +2123,21 @@ pub extern "C" fn vericache_last_error() -> *const c_char {
 /// Returns null on error (inspect `vericache_last_error()`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vericache_create(cfg: *const VeriCacheConfigC) -> *mut VeriCacheHandle {
+    unsafe { create_worker(cfg, false) }
+}
+
+/// Create a worker with block 0 reserved before the cache starts serving peers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vericache_create_unified_hbm(
+    cfg: *const VeriCacheConfigC,
+) -> *mut VeriCacheHandle {
+    unsafe { create_worker(cfg, true) }
+}
+
+unsafe fn create_worker(
+    cfg: *const VeriCacheConfigC,
+    reserve_hbm_null: bool,
+) -> *mut VeriCacheHandle {
     if cfg.is_null() {
         set_last_error("cfg pointer is null");
         return core::ptr::null_mut();
@@ -2057,7 +2149,12 @@ pub unsafe extern "C" fn vericache_create(cfg: *const VeriCacheConfigC) -> *mut 
         return core::ptr::null_mut();
     }
     let mut storage = StorageConfig::new(c.node_id, c.frame_size, c.dram_frames);
-    storage.max_leases = 256;
+    storage.max_leases = (c.hbm_frames as usize).saturating_mul(2)
+        .saturating_add(256).min(u32::MAX as usize);
+    if reserve_hbm_null && c.hbm_frames == 0 {
+        set_last_error("unified HBM requires hbm_frames > 0");
+        return core::ptr::null_mut();
+    }
     if c.hbm_frames > 0 && c.gpu_device_id < 0 {
         set_last_error("hbm_frames > 0 requires a CUDA device");
         return core::ptr::null_mut();
@@ -2139,6 +2236,7 @@ pub unsafe extern "C" fn vericache_create(cfg: *const VeriCacheConfigC) -> *mut 
         storage,
         peers,
         gpu_device_id: c.gpu_device_id,
+        reserve_hbm_null,
     };
     let queue = Arc::new(WorkQueue::new());
     let key_mirror = Arc::new(LocalKeyMirror::new());
@@ -3061,6 +3159,34 @@ pub unsafe extern "C" fn vericache_push_batch_to_peer(
     peer_node_id: u64,
     pushed_out: *mut usize,
 ) -> i32 {
+    unsafe { push_batch(handle, keys4, count, peer_node_id, PushMode::Dram, false, pushed_out) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vericache_push_batch_to_peer_mode(
+    handle: *mut VeriCacheHandle,
+    keys4: *const u64,
+    count: usize,
+    peer_node_id: u64,
+    mode: u32,
+    pushed_out: *mut usize,
+) -> i32 {
+    let Ok(mode) = PushMode::try_from(mode) else {
+        set_last_error("invalid push mode");
+        return -1;
+    };
+    unsafe { push_batch(handle, keys4, count, peer_node_id, mode, true, pushed_out) }
+}
+
+unsafe fn push_batch(
+    handle: *mut VeriCacheHandle,
+    keys4: *const u64,
+    count: usize,
+    peer_node_id: u64,
+    mode: PushMode,
+    wait_published: bool,
+    pushed_out: *mut usize,
+) -> i32 {
     if handle.is_null()
         || pushed_out.is_null()
         || (count != 0 && keys4.is_null())
@@ -3080,6 +3206,8 @@ pub unsafe extern "C" fn vericache_push_batch_to_peer(
         h.send_low(LowCommand::PushBatch {
             keys,
             peer_node_id,
+            mode,
+            wait_published,
             reply,
         }),
         result,
@@ -3125,6 +3253,202 @@ pub unsafe extern "C" fn vericache_revoke_peer_writes(
         }
         Err(code) => code,
     }
+}
+
+unsafe fn hbm_command(handle: *mut VeriCacheHandle, operation: HbmCommand) -> Result<HbmReply, i32> {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return Err(invalid_hbm_arguments());
+    };
+    let (reply, result) = mpsc::channel();
+    write_worker_reply(handle.send_low(LowCommand::Hbm { operation, reply }), result)
+}
+
+fn invalid_hbm_arguments() -> i32 {
+    set_last_error("invalid HBM arguments");
+    -1
+}
+
+fn valid_hbm_array<T>(ptr: *const T, count: usize) -> bool {
+    count == 0 || (!ptr.is_null() && count <= isize::MAX as usize / size_of::<T>())
+}
+
+unsafe fn hbm_input_blocks(blocks: *const u32, count: usize) -> Vec<u32> {
+    if count == 0 {
+        Vec::new()
+    } else {
+        unsafe { core::slice::from_raw_parts(blocks, count) }.to_vec()
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vericache_device_slab_info(
+    handle: *mut VeriCacheHandle,
+    out_base_ptr: *mut usize,
+    out_frame_size: *mut usize,
+    out_num_frames: *mut u32,
+    out_first_frame: *mut u32,
+) -> i32 {
+    if out_base_ptr.is_null() || out_frame_size.is_null()
+        || out_num_frames.is_null() || out_first_frame.is_null()
+    {
+        return invalid_hbm_arguments();
+    }
+    match unsafe { hbm_command(handle, HbmCommand::SlabInfo) } {
+        Ok(HbmReply::SlabInfo(base, size, count, first)) => {
+            unsafe {
+                *out_base_ptr = base;
+                *out_frame_size = size;
+                *out_num_frames = count;
+                *out_first_frame = first;
+            }
+            0
+        }
+        Ok(_) => unreachable!(),
+        Err(code) => code,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vericache_hbm_reserve_null_block(handle: *mut VeriCacheHandle) -> i32 {
+    unsafe { hbm_command(handle, HbmCommand::ReserveNull) }.map_or_else(|code| code, |_| 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vericache_hbm_acquire_batch(
+    handle: *mut VeriCacheHandle,
+    count: usize,
+    out_block_ids: *mut u32,
+    out_acquired: *mut usize,
+) -> i32 {
+    if out_acquired.is_null() || !valid_hbm_array(out_block_ids, count) {
+        return invalid_hbm_arguments();
+    }
+    unsafe { *out_acquired = 0 };
+    match unsafe { hbm_command(handle, HbmCommand::Acquire(count)) } {
+        Ok(HbmReply::Blocks(blocks)) => {
+            unsafe {
+                if !blocks.is_empty() {
+                    core::ptr::copy_nonoverlapping(blocks.as_ptr(), out_block_ids, blocks.len());
+                }
+                *out_acquired = blocks.len();
+            }
+            0
+        }
+        Ok(_) => unreachable!(),
+        Err(code) => code,
+    }
+}
+
+unsafe fn hbm_count_command(handle: *mut VeriCacheHandle, command: HbmCommand, out: *mut usize) -> i32 {
+    unsafe { *out = 0 };
+    match unsafe { hbm_command(handle, command) } {
+        Ok(HbmReply::Count(count)) => {
+            unsafe { *out = count };
+            0
+        }
+        Ok(_) => unreachable!(),
+        Err(code) => code,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vericache_hbm_commit_batch(
+    handle: *mut VeriCacheHandle,
+    block_ids: *const u32,
+    keys: *const u64,
+    count: usize,
+    cuda_stream: usize,
+    keep_pinned: i32,
+    out_committed: *mut usize,
+) -> i32 {
+    if out_committed.is_null() || !valid_hbm_array(block_ids, count)
+        || !valid_hbm_array(keys.cast::<[u64; 4]>(), count)
+    {
+        return invalid_hbm_arguments();
+    }
+    if count == 0 {
+        unsafe { *out_committed = 0 };
+        return if handle.is_null() { invalid_hbm_arguments() } else { 0 };
+    }
+    let blocks = unsafe { hbm_input_blocks(block_ids, count) };
+    let keys = unsafe { read_keys(keys, count) };
+    unsafe {
+        hbm_count_command(handle, HbmCommand::Commit(blocks, keys, cuda_stream, keep_pinned != 0), out_committed)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vericache_hbm_pin_batch(
+    handle: *mut VeriCacheHandle,
+    block_ids: *const u32,
+    count: usize,
+    out_pinned: *mut usize,
+) -> i32 {
+    if out_pinned.is_null() || !valid_hbm_array(block_ids, count) {
+        return invalid_hbm_arguments();
+    }
+    let blocks = unsafe { hbm_input_blocks(block_ids, count) };
+    unsafe { hbm_count_command(handle, HbmCommand::Pin(blocks), out_pinned) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vericache_hbm_release_batch(
+    handle: *mut VeriCacheHandle,
+    block_ids: *const u32,
+    count: usize,
+    cuda_stream: usize,
+) -> i32 {
+    if !valid_hbm_array(block_ids, count) || handle.is_null() {
+        return invalid_hbm_arguments();
+    }
+    if count == 0 {
+        return 0;
+    }
+    let blocks = unsafe { hbm_input_blocks(block_ids, count) };
+    unsafe { hbm_command(handle, HbmCommand::Release(blocks, cuda_stream)) }
+        .map_or_else(|code| code, |_| 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vericache_hbm_lookup_blocks(
+    handle: *mut VeriCacheHandle,
+    keys: *const u64,
+    count: usize,
+    out_block_ids: *mut u32,
+) -> i32 {
+    if handle.is_null() || !valid_hbm_array(keys.cast::<[u64; 4]>(), count)
+        || !valid_hbm_array(out_block_ids, count)
+    {
+        return invalid_hbm_arguments();
+    }
+    if count == 0 {
+        return 0;
+    }
+    let keys = unsafe { read_keys(keys, count) };
+    match unsafe { hbm_command(handle, HbmCommand::Lookup(keys)) } {
+        Ok(HbmReply::Blocks(blocks)) => {
+            unsafe { core::ptr::copy_nonoverlapping(blocks.as_ptr(), out_block_ids, count) };
+            0
+        }
+        Ok(_) => unreachable!(),
+        Err(code) => code,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vericache_hbm_free_count(
+    handle: *mut VeriCacheHandle,
+    out_free_blocks: *mut usize,
+) -> i32 {
+    if out_free_blocks.is_null() {
+        return invalid_hbm_arguments();
+    }
+    unsafe { hbm_count_command(handle, HbmCommand::FreeCount, out_free_blocks) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vericache_hbm_reset_prefix_cache(handle: *mut VeriCacheHandle) -> i32 {
+    unsafe { hbm_command(handle, HbmCommand::ResetPrefix) }.map_or_else(|code| code, |_| 0)
 }
 
 fn write_worker_reply<T>(

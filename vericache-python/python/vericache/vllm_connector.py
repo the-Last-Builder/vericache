@@ -5,9 +5,16 @@ Supports two usage modes through the same `VeriCacheConnector` class:
    - Loaded via `--kv-transfer-config '{"kv_connector":"VeriCacheConnector",
      "kv_connector_module_path":"vericache.vllm_connector","kv_role":"kv_both",
      "kv_connector_extra_config":{...}}'`.
-   - For PD disaggregation, `pd_role` in the extra config can override the
-     `kv_producer`/`kv_consumer` roles. A Prefill worker with
-     `pd_decode_peer_node_id` schedules RDMA WRITE pushes after its DRAM saves.
+   - PD Prefill selects the peer from the request's `target_decode_node_id` (or
+     `decode_node_id`), with `pd_decode_peer_node_id` as the engine default.
+     `pd_push_mode` selects dram, gdr, or auto. The final prompt step's
+     `wait_for_save` waits for Decode publication after RDMA visibility and
+     LOCAL_INV before returning the step output. `request_finished` retains
+     the block table until the worker reports `finished_sending`.
+   - With the vLLM 0.34 patch and `unified_hbm=True`, the GPU model runner
+     views the Rust-owned slab in BLNHC layout. The Scheduler obtains
+     reservations and leases over AF_UNIX. Decode adopts leased HBM hits
+     directly and uses paged H2D DMA for DRAM hits.
    - Implements `SupportsHMA` (`request_finished_all_groups`, lookahead block
      hashes, hybrid FullAttention + SlidingWindow + Mamba/short-conv groups,
      such as Thinking Machines' looped hybrid `Inkling-2-Mini`).
@@ -25,7 +32,7 @@ Supports two usage modes through the same `VeriCacheConnector` class:
 
 from __future__ import annotations
 
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 import hashlib
@@ -37,12 +44,18 @@ import socket
 import struct
 import threading
 import time
-from typing import Any, Callable, Iterable, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, Sequence
 
-from . import HitInfo, HitLocation, ObjectKey, PeerSpec, VeriCacheClient, key_from_bytes
+from . import (
+    HitInfo, HitLocation, ObjectKey, PeerSpec, VeriCacheClient, _push_mode_id,
+    key_from_bytes, wrap_cuda_ptr_as_int8_tensor,
+)
 from .directory import ClusterDirectoryClient
 
 logger = logging.getLogger("vericache.vllm_connector")
+
+if TYPE_CHECKING:
+    import torch
 
 
 def _pd_config(transfer_config: Any, extra_config: dict[str, Any]) -> tuple[str | None, int | None]:
@@ -57,6 +70,77 @@ def _pd_config(transfer_config: Any, extra_config: dict[str, Any]) -> tuple[str 
     if peer is not None and (type(peer) is not int or not 0 <= peer < 1 << 64):
         raise ValueError("pd_decode_peer_node_id must be a uint64 integer")
     return role, peer if role == "prefill" else None
+
+
+def _decode_route(request: Any, default_peer: int | None) -> tuple[int, str | None]:
+    params = getattr(request, "kv_transfer_params", None) or {}
+    peer = params.get("target_decode_node_id")
+    if peer is None:
+        peer = params.get("decode_node_id")
+    if peer is None:
+        peer = default_peer
+    if type(peer) is not int or not 0 <= peer < 1 << 64:
+        raise ValueError("Prefill requires a uint64 target_decode_node_id or pd_decode_peer_node_id")
+    transfer = params.get("transfer_id")
+    return peer, None if transfer is None else str(transfer)
+
+
+def _new_cache_client(extra: dict[str, Any], gpu: int, frames: int, size: int) -> VeriCacheClient:
+    dram = int(extra.get("dram_frames", 512))
+    nvme_dir = extra.get("nvme_dir")
+    nvme_frames = int(extra.get("nvme_frames", 0))
+    if nvme_dir:
+        nvme_dir = os.path.join(str(nvme_dir), f"rank_{gpu}")
+        os.makedirs(nvme_dir, exist_ok=True)
+        if nvme_frames <= 0:
+            nvme_frames = max(dram * 2, 256)
+    return VeriCacheClient(
+        node_id=int(extra.get("node_id", 1)), frame_size=size, dram_frames=dram,
+        gpu_device_id=gpu, hbm_frames=frames, nvme_dir=nvme_dir,
+        nvme_frames=nvme_frames if nvme_dir else 0, rdma_device=extra.get("rdma_device"),
+        rdma_gid_index=int(extra.get("rdma_gid_index", 0)),
+        rdma_windows_per_peer=int(extra.get("rdma_windows_per_peer", 32)),
+        rdma_max_rd_atomic=int(extra.get("rdma_max_rd_atomic", 16)),
+        unified_hbm=bool(extra.get("unified_hbm", False)),
+        peers=[
+            PeerSpec(int(p["peer_node_id"]), str(p["tcp_addr"]),
+                     bool(p.get("is_listener", False)), int(p.get("psn_hint", 0x1000)))
+            for p in extra.get("peers") or ()
+        ],
+    )
+
+
+# Worker-local handoff from the model runner's allocator to connector registration.
+_WORKER_SLABS: dict[tuple[str, int], VeriCacheClient] = {}
+
+
+def allocate_unified_hbm_buffer(
+    vllm_config: Any, kv_cache_config: Any, device: Any, raw_size: int,
+) -> torch.Tensor:
+    transfer = vllm_config.kv_transfer_config
+    extra = transfer.kv_connector_extra_config
+    block_stride = int(kv_cache_config.kv_cache_tensors[0].block_stride)
+    num_blocks = int(kv_cache_config.num_blocks)
+    assert block_stride > 0 and block_stride % 4096 == 0
+    assert 0 < raw_size <= num_blocks * block_stride
+    if any(t.block_stride != block_stride for t in kv_cache_config.kv_cache_tensors):
+        raise ValueError("unified HBM requires a common block stride for all cache views")
+    gpu = device.index if device.index is not None else 0
+    key = (_local_lookup_sock_path(vllm_config, extra), gpu)
+    if key in _WORKER_SLABS:
+        raise RuntimeError("a VeriCache slab is already awaiting worker registration")
+    client = _new_cache_client(extra, gpu, num_blocks, block_stride)
+    try:
+        client.hbm_reserve_null_block()
+        base, stride, count, _first = client.device_slab_info()
+        if stride != block_stride or count != num_blocks:
+            raise RuntimeError("VeriCache device slab does not match the vLLM allocation")
+        buf = wrap_cuda_ptr_as_int8_tensor(base, raw_size, gpu, client)
+    except BaseException:
+        client.close()
+        raise
+    _WORKER_SLABS[key] = client
+    return buf
 
 
 _HAS_VLLM = False
@@ -202,6 +286,32 @@ _LOOKUP_KEY_STRUCT = struct.Struct("<4Q")
 _MAX_LOOKUP_BATCH = 1_000_000
 _STATS_SNAPSHOT = 0xFFFFFFFF
 _STATS_DRAIN = 0xFFFFFFFE
+_HBM_ACQUIRE = 0xFFFFFFFD
+_HBM_COMMIT = 0xFFFFFFFC
+_HBM_PIN = 0xFFFFFFFB
+_HBM_RELEASE = 0xFFFFFFFA
+_HBM_LOOKUP_BLOCKS = 0xFFFFFFF9
+_HBM_FREE_COUNT = 0xFFFFFFF8
+_PUSH_SYNC = 0xFFFFFFF7
+_REVOKE_WRITES = 0xFFFFFFF6
+_HBM_RESET_PREFIX = 0xFFFFFFF5
+_MUTATION_OPS = range(_HBM_RESET_PREFIX, _HBM_ACQUIRE + 1)
+_COMMIT_ENTRY = struct.Struct("<I4Q")
+_PUSH_HEADER = struct.Struct("<QB")
+_RPC_RESULT = struct.Struct("<BI")
+_MAX_RPC_BYTES = _MAX_LOOKUP_BATCH * _COMMIT_ENTRY.size + _PUSH_HEADER.size
+
+
+def _pack_rpc_keys(keys: Sequence[ObjectKey]) -> bytes:
+    return b"".join(_LOOKUP_KEY_STRUCT.pack(*key) for key in keys)
+
+
+def _pack_rpc_blocks(blocks: Sequence[int]) -> bytes:
+    return struct.pack(f"<{len(blocks)}I", *blocks)
+
+
+def _unpack_rpc_blocks(raw: bytes) -> list[int]:
+    return [block for (block,) in struct.iter_unpack("<I", raw)]
 
 
 def _recv_exact_unix(sock: socket.socket, n: int) -> bytes:
@@ -229,7 +339,7 @@ def _local_lookup_sock_path(vllm_config: Any, extra_config: dict[str, Any]) -> s
         tag = f"{engine_id}_dp{dp_rank}"
     else:
         node_id = int(extra_config.get("node_id", 1))
-        tag = f"node{node_id}_dp{dp_rank}_{os.getpid()}"
+        tag = f"uid{os.getuid()}_node{node_id}_dp{dp_rank}"
     safe_tag = "".join(c if (c.isalnum() or c in "-_") else "_" for c in str(tag))
     if len(safe_tag) > 64:
         safe_tag = hashlib.sha256(safe_tag.encode("utf-8")).hexdigest()[:32]
@@ -250,11 +360,15 @@ class _LocalLookupServer:
         contains_fn: Callable[[Sequence[ObjectKey]], Sequence[HitLocation]],
         contains_flags_fn: Optional[Callable[[Sequence[Any]], bytes]] = None,
         stats_fn: Optional[Callable[[bool], dict[str, Any]]] = None,
+        cache_client: VeriCacheClient | None = None,
+        synchronize: Callable[[], None] | None = None,
     ) -> None:
         self._sock_path = sock_path
         self._contains_fn = contains_fn
         self._contains_flags_fn = contains_flags_fn
         self._stats_fn = stats_fn
+        self._cache_client = cache_client
+        self._synchronize = synchronize
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
@@ -321,6 +435,18 @@ class _LocalLookupServer:
                     reply = json.dumps(self._stats_fn(count == _STATS_DRAIN)).encode()
                     conn.sendall(_LOOKUP_HDR.pack(len(reply)) + reply)
                     continue
+                if count in _MUTATION_OPS and self._cache_client is not None:
+                    (size,) = _LOOKUP_HDR.unpack(_recv_exact_unix(conn, _LOOKUP_HDR.size))
+                    if size > _MAX_RPC_BYTES:
+                        break
+                    payload = _recv_exact_unix(conn, size)
+                    try:
+                        reply = self._cache_rpc(count, payload)
+                        conn.sendall(_RPC_RESULT.pack(0, len(reply)) + reply)
+                    except (ValueError, RuntimeError, struct.error) as error:
+                        reply = str(error).encode()
+                        conn.sendall(_RPC_RESULT.pack(1, len(reply)) + reply)
+                    continue
                 if count > _MAX_LOOKUP_BATCH:
                     break
                 if count == 0:
@@ -347,6 +473,46 @@ class _LocalLookupServer:
                 conn.close()
             except OSError:
                 pass
+
+    def _cache_rpc(self, op: int, data: bytes) -> bytes:
+        client = self._cache_client
+        assert client is not None
+        if op in (_HBM_COMMIT, _HBM_RELEASE, _HBM_RESET_PREFIX) and self._synchronize is not None:
+            self._synchronize()
+        if op == _HBM_ACQUIRE:
+            (count,) = _LOOKUP_HDR.unpack(data)
+            if count > _MAX_LOOKUP_BATCH:
+                raise ValueError("HBM acquire batch exceeds RPC limit")
+            return _pack_rpc_blocks(client.hbm_acquire_batch(count))
+        if op == _HBM_COMMIT:
+            items = list(_COMMIT_ENTRY.iter_unpack(data))
+            committed = client.hbm_commit_batch(
+                [item[0] for item in items], [item[1:] for item in items], keep_pinned=True
+            )
+            return _LOOKUP_HDR.pack(committed)
+        if op == _HBM_PIN:
+            return _LOOKUP_HDR.pack(client.hbm_pin_batch(_unpack_rpc_blocks(data)))
+        if op == _HBM_RELEASE:
+            client.hbm_release_batch(_unpack_rpc_blocks(data))
+            return b""
+        if op == _HBM_LOOKUP_BLOCKS:
+            keys = list(_LOOKUP_KEY_STRUCT.iter_unpack(data))
+            return _pack_rpc_blocks(client.hbm_lookup_blocks(keys))
+        if op == _HBM_FREE_COUNT and not data:
+            return _LOOKUP_HDR.pack(client.hbm_free_count())
+        if op == _HBM_RESET_PREFIX and not data:
+            client.hbm_reset_prefix_cache()
+            return b""
+        if op == _PUSH_SYNC:
+            peer, mode = _PUSH_HEADER.unpack_from(data)
+            if mode > 2:
+                raise ValueError("invalid push mode")
+            keys = list(_LOOKUP_KEY_STRUCT.iter_unpack(data[_PUSH_HEADER.size:]))
+            return _LOOKUP_HDR.pack(client.push_batch_to_peer(keys, peer, mode=("dram", "gdr", "auto")[mode]))
+        if op == _REVOKE_WRITES:
+            peer, unilateral = _PUSH_HEADER.unpack(data)
+            return struct.pack("<II", *client.revoke_peer_writes(peer, bool(unilateral)))
+        raise ValueError("invalid VeriCache RPC operation or payload")
 
     def close(self) -> None:
         self._stop.set()
@@ -396,7 +562,11 @@ class _LocalLookupClient:
         if self._sock is None:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.settimeout(self._timeout_s)
-            s.connect(self._sock_path)
+            try:
+                s.connect(self._sock_path)
+            except OSError:
+                s.close()
+                raise
             self._sock = s
         return self._sock
 
@@ -443,9 +613,217 @@ class _LocalLookupClient:
                         return None
         return None
 
+    def _cache_rpc(self, op: int, payload: bytes = b"", *, long: bool = False) -> bytes:
+        if len(payload) > _MAX_RPC_BYTES:
+            raise ValueError("VeriCache RPC batch exceeds the wire limit")
+        with self._lock:
+            try:
+                sock = self._ensure_conn()
+                sock.settimeout(max(self._timeout_s, 2.0 * (len(payload) // 32 + 1)) if long else self._timeout_s)
+                sock.sendall(struct.pack("<II", op, len(payload)) + payload)
+                status, size = _RPC_RESULT.unpack(_recv_exact_unix(sock, _RPC_RESULT.size))
+                if size > _MAX_RPC_BYTES:
+                    raise OSError("invalid VeriCache RPC response size")
+                result = _recv_exact_unix(sock, size)
+            except (EOFError, OSError) as error:
+                self._reset_conn()
+                # A lost reply may already have changed the worker's lease state.
+                raise RuntimeError(f"VeriCache RPC {op:#x} failed: {error}") from error
+            finally:
+                if self._sock is not None:
+                    self._sock.settimeout(self._timeout_s)
+        if status:
+            raise RuntimeError(result.decode(errors="replace"))
+        return result
+
+    def hbm_acquire_batch(self, count: int) -> list[int]:
+        return _unpack_rpc_blocks(self._cache_rpc(_HBM_ACQUIRE, _LOOKUP_HDR.pack(count)))
+
+    def hbm_commit_batch(self, blocks: Sequence[int], keys: Sequence[ObjectKey]) -> int:
+        payload = b"".join(_COMMIT_ENTRY.pack(block, *key) for block, key in zip(blocks, keys, strict=True))
+        return _LOOKUP_HDR.unpack(self._cache_rpc(_HBM_COMMIT, payload))[0]
+
+    def hbm_pin_batch(self, blocks: Sequence[int]) -> int:
+        return _LOOKUP_HDR.unpack(self._cache_rpc(_HBM_PIN, _pack_rpc_blocks(blocks)))[0]
+
+    def hbm_release_batch(self, blocks: Sequence[int]) -> None:
+        if blocks:
+            self._cache_rpc(_HBM_RELEASE, _pack_rpc_blocks(blocks))
+
+    def hbm_lookup_blocks(self, keys: Sequence[ObjectKey]) -> list[int]:
+        return _unpack_rpc_blocks(self._cache_rpc(_HBM_LOOKUP_BLOCKS, _pack_rpc_keys(keys)))
+
+    def hbm_free_count(self) -> int:
+        return _LOOKUP_HDR.unpack(self._cache_rpc(_HBM_FREE_COUNT))[0]
+
+    def hbm_reset_prefix_cache(self) -> None:
+        self._cache_rpc(_HBM_RESET_PREFIX)
+
+    def push_sync(self, keys: Sequence[ObjectKey], peer: int, mode: str) -> int:
+        payload = _PUSH_HEADER.pack(peer, _push_mode_id(mode)) + _pack_rpc_keys(keys)
+        return _LOOKUP_HDR.unpack(self._cache_rpc(_PUSH_SYNC, payload, long=True))[0]
+
+    def revoke_writes(self, peer: int, unilateral_only: bool = False) -> tuple[int, int]:
+        payload = _PUSH_HEADER.pack(peer, unilateral_only)
+        return struct.unpack("<II", self._cache_rpc(_REVOKE_WRITES, payload))
+
     def close(self) -> None:
         with self._lock:
             self._reset_conn()
+
+
+class VeriCacheHbmBlockGuard:
+    """Translate vLLM references into reservations or verified reader leases."""
+
+    def __init__(self, rpc: _LocalLookupClient, pool: Any) -> None:
+        self.rpc = rpc
+        self.pool = pool
+        self._writes: set[int] = set()
+        self._queued: dict[int, ObjectKey] = {}
+        self._inflight: dict[int, ObjectKey] = {}
+        self._pending_release: set[int] = set()
+        self._step_refs: Counter[int] = Counter()
+        self._step_blocks: dict[int, set[int]] = {}
+        self._next_step_blocks: set[int] = set()
+        self._next_step = 0
+        self._lookup: dict[bytes, tuple[int, int]] = {}
+        self._lookup_pins: set[int] = set()
+
+    def get_num_free_blocks(self) -> int:
+        # vLLM's admission calculation includes ref_cnt=0 prefix hits in the
+        # number of needed blocks. Keep those temporary holds in its free budget.
+        return self.rpc.hbm_free_count() + len(self._lookup_pins)
+
+    def acquire_blocks(self, n: int) -> list[int]:
+        if n == 0:
+            return []
+        blocks = self.rpc.hbm_acquire_batch(n)
+        if len(blocks) != n:
+            self.rpc.hbm_release_batch(blocks)
+            raise RuntimeError(f"VeriCache reserved {len(blocks)} of {n} requested HBM blocks")
+        self._writes.update(blocks)
+        return blocks
+
+    def pin_blocks(self, block_ids: Sequence[int]) -> None:
+        adopted = self._lookup_pins.intersection(block_ids)
+        retained = self._pending_release.intersection(block_ids)
+        pins = list(dict.fromkeys(b for b in block_ids if b not in adopted and b not in retained))
+        if pins:
+            pinned = self.rpc.hbm_pin_batch(pins)
+            if pinned != len(pins):
+                self.rpc.hbm_release_batch(pins[:pinned])
+                raise RuntimeError("VeriCache HBM prefix changed before touch")
+        self.rpc.hbm_release_batch(sorted(adopted & retained))
+        self._lookup_pins.difference_update(adopted)
+        self._pending_release.difference_update(retained)
+
+    def commit_full_blocks(self, block_ids: Sequence[int], keys: Sequence[ObjectKey]) -> None:
+        for block, key in zip(block_ids, keys, strict=True):
+            if block in self._writes and block not in self._inflight:
+                self._queued[block] = key
+
+    def take_commits(self) -> dict[int, ObjectKey]:
+        commits, self._queued = self._queued, {}
+        self._inflight.update(commits)
+        return commits
+
+    def commit_ready(self, blocks: Sequence[int]) -> None:
+        if blocks:
+            keys = [self._inflight[block] for block in blocks]
+            committed = self.rpc.hbm_commit_batch(blocks, keys)
+            if committed != len(blocks):
+                raise RuntimeError(f"VeriCache committed {committed}/{len(blocks)} HBM blocks")
+            self.complete_commits(blocks)
+
+    @property
+    def has_pending_work(self) -> bool:
+        return bool(self._queued or self._inflight or self._step_blocks)
+
+    def stage_step_blocks(self, blocks: Iterable[int]) -> None:
+        # CoW endpoints can lose their vLLM ref before build_connector_meta.
+        self._next_step_blocks.update(b for b in blocks if b)
+
+    def take_step(self, blocks: Iterable[int]) -> int | None:
+        self.stage_step_blocks(blocks)
+        if not self._next_step_blocks:
+            return None
+        step = self._next_step
+        self._next_step += 1
+        self._step_blocks[step], self._next_step_blocks = self._next_step_blocks, set()
+        self._step_refs.update(self._step_blocks[step])
+        return step
+
+    def complete_steps(self, steps: Iterable[int]) -> None:
+        for step in steps:
+            blocks = self._step_blocks.pop(step)
+            self._step_refs.subtract(blocks)
+            for block in blocks:
+                if not self._step_refs[block]:
+                    del self._step_refs[block]
+            self._release_retired(blocks)
+
+    def _release_retired(self, blocks: Iterable[int]) -> None:
+        retired = [
+            b for b in self._pending_release.intersection(blocks)
+            if b not in self._step_refs and b not in self._inflight and b not in self._next_step_blocks
+        ]
+        self.rpc.hbm_release_batch(retired)
+        self._pending_release.difference_update(retired)
+        self._writes.difference_update(retired)
+
+    def complete_commits(self, blocks: Sequence[int]) -> None:
+        for block in blocks:
+            self._inflight.pop(block)
+        self._writes.difference_update(blocks)
+        self._release_retired(blocks)
+
+    def release_blocks(self, block_ids: Sequence[int]) -> None:
+        for block in block_ids:
+            self._queued.pop(block, None)
+        self._pending_release.update(block_ids)
+        self._release_retired(block_ids)
+
+    def lookup_gdr_hit_blocks(self, keys: Sequence[ObjectKey]) -> list[int]:
+        return self.rpc.hbm_lookup_blocks(keys) if keys else []
+
+    def begin_lookup(self, candidates: dict[bytes, int]) -> None:
+        self.finish_lookup()
+        blocks = self.lookup_gdr_hit_blocks([object_key_from_vllm_block_hash(h) for h in candidates])
+        surplus = []
+        for (block_hash, tokens), block in zip(candidates.items(), blocks, strict=True):
+            if block == 0:
+                continue
+            self._lookup[block_hash] = (block, tokens)
+            if self.pool.blocks[block].ref_cnt or block in self._lookup_pins:
+                surplus.append(block)
+            else:
+                self._lookup_pins.add(block)
+        self.rpc.hbm_release_batch(surplus)
+
+    def begin_prefix_lookup(self, request: Any, group_sizes: Sequence[int], limit: int) -> None:
+        from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id, resolve_block_hashes
+
+        candidates = {}
+        for group, block_size in enumerate(group_sizes):
+            hashes = resolve_block_hashes(request.block_hashes, self.pool.hash_block_size, block_size)
+            candidates.update(
+                (make_block_hash_with_group_id(h, group), (index + 1) * block_size)
+                for index, h in enumerate(hashes[:limit // block_size])
+            )
+        self.begin_lookup(candidates)
+
+    def cached_block(self, block_hash: bytes) -> tuple[int, int] | None:
+        return self._lookup.get(block_hash)
+
+    def finish_lookup(self, keep: Iterable[int] = ()) -> None:
+        keep = set(keep)
+        self.rpc.hbm_release_batch(sorted(self._lookup_pins - keep))
+        self._lookup_pins.intersection_update(keep)
+        self._lookup.clear()
+
+    def reset_prefix_cache(self) -> None:
+        self.finish_lookup()
+        self.rpc.hbm_reset_prefix_cache()
 
 
 # ---------------------------------------------------------------------------
@@ -458,6 +836,8 @@ class BlockTransferSpec:
     request_id: str
     block_ids: list[int]
     prefix_digests: list[bytes]
+    decode_peer: int | None = None
+    transfer_id: str | None = None
 
 
 @dataclass
@@ -483,6 +863,15 @@ class VeriCacheLoadReqSpec:
 
 
 @dataclass
+class VeriCachePush:
+    req_id: str
+    peer: int
+    transfer_id: str | None
+    gpu_blocks: list[int]
+    keys: list[ObjectKey]
+
+
+@dataclass
 class VeriCacheV1Metadata(KVConnectorMetadata):
     """Per-step Scheduler -> Worker metadata for content-addressed VeriCache HMA transfers."""
 
@@ -497,6 +886,10 @@ class VeriCacheV1Metadata(KVConnectorMetadata):
     store_gpu_blocks: list[int] = field(default_factory=list)
     store_keys: list[ObjectKey] = field(default_factory=list)
 
+    hbm_commits: dict[int, ObjectKey] = field(default_factory=dict)
+    hbm_step: int | None = None
+    pd_pushes: list[VeriCachePush] = field(default_factory=list)
+    pd_finishes: list[VeriCachePush] = field(default_factory=list)
     need_flush: bool = False
 
 
@@ -507,6 +900,9 @@ class VeriCacheWorkerMetadata(SimpleCPUOffloadWorkerMetadata):
     store_committed_counts: dict[int, int] = field(default_factory=dict)
     missed_local_cpu_blocks: set[int] = field(default_factory=set)
     missed_remote_keys: list[ObjectKey] = field(default_factory=list)
+    hbm_committed: list[int] = field(default_factory=list)
+    hbm_ready: list[int] = field(default_factory=list)
+    hbm_steps_done: list[int] = field(default_factory=list)
 
     def aggregate(self, other: Any) -> "VeriCacheWorkerMetadata":
         merged_events = dict(self.completed_store_events)
@@ -527,6 +923,9 @@ class VeriCacheWorkerMetadata(SimpleCPUOffloadWorkerMetadata):
             store_committed_counts=merged_commits,
             missed_local_cpu_blocks=merged_missed,
             missed_remote_keys=merged_missed_remote,
+            hbm_committed=sorted(set(self.hbm_committed).union(getattr(other, "hbm_committed", ()))),
+            hbm_ready=sorted(set(self.hbm_ready).union(getattr(other, "hbm_ready", ()))),
+            hbm_steps_done=sorted(set(self.hbm_steps_done).union(getattr(other, "hbm_steps_done", ()))),
         )
 
 
@@ -553,9 +952,19 @@ class _VeriCacheHmaWorker:
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.extra_config = dict(extra_config)
-        _, self._pd_decode_peer_node_id = _pd_config(
+        self._pd_role, self._pd_decode_peer_node_id = _pd_config(
             getattr(vllm_config, "kv_transfer_config", None), extra_config
         )
+        self._pd_push_mode = extra_config.get("pd_push_mode", "dram")
+        _push_mode_id(self._pd_push_mode)
+        self._unified_hbm = bool(extra_config.get("unified_hbm", False))
+        self._save_decode_cache = bool(extra_config.get("save_decode_cache", False))
+        self._delivered: dict[str, VeriCachePush] = {}
+        self._finished_pd: set[str] = set()
+        self._seen_pd_finishes: set[str] = set()
+        self._hbm_committed: list[int] = []
+        self._hbm_ready: list[int] = []
+        self._hbm_steps_done: list[int] = []
 
         self.client: VeriCacheClient | None = None
         self.device: Any = None
@@ -646,146 +1055,105 @@ class _VeriCacheHmaWorker:
         num_blocks = int(self.kv_cache_config.num_blocks)
         assert self.kv_cache_config.kv_cache_tensors
 
-        # Mirror vLLM's SimpleCPUOffloadWorker region discovery so FullAttention,
-        # SlidingWindow, Mamba/short-conv, and looped-pass layers are all captured
-        # as raw [num_blocks, block_bytes] byte views in GPU HBM.
-        unique_regions: list[tuple[str, Any, int, int]] = []
-        seen: set[tuple[Any, int]] = set()
-        offset = 0
-        for kv_cache_tensor in self.kv_cache_config.kv_cache_tensors:
-            name = next((n for n in kv_cache_tensor.layers if n in kv_caches), None)
-            if name is None:
-                continue
-            num_layers = len(kv_cache_tensor.layers)
-            block_bytes = int(kv_cache_tensor.block_stride)
-            blocks_span = num_blocks * block_bytes
-            layer_outermost = int(kv_cache_tensor.layer_stride) >= blocks_span
-            if layer_outermost:
-                start = int(kv_cache_tensor.offset)
-                span = num_layers * int(kv_cache_tensor.layer_stride)
-                layer_names = kv_cache_tensor.layers
-            else:
-                start = 0
-                span = blocks_span
-                layer_names = kv_cache_tensor.layers[:1]
-
-            cache = kv_caches[name]
-            raw = torch.empty(0, dtype=torch.uint8, device=cache.device).set_(
-                cache.untyped_storage()
-            )
-            assert raw.numel() >= start + span, (
-                f"KV cache {name!r} storage has {raw.numel()} bytes, smaller than "
-                f"{start + span} bytes required"
-            )
-            regions = raw[start : start + span].view(-1, num_blocks, block_bytes)
-            groups_per_layer, remainder = divmod(len(regions), len(layer_names))
-            assert remainder == 0
-            for idx, region in enumerate(regions):
-                key = (region.device, region.data_ptr())
-                if key in seen:
+        gpu_dev = self.device.index if self.device.index is not None else 0
+        if self._unified_hbm:
+            key = (_local_lookup_sock_path(self.vllm_config, self.extra_config), gpu_dev)
+            self.client = _WORKER_SLABS.pop(key, None)
+            if self.client is None:
+                raise RuntimeError("unified HBM requires the VeriCache vLLM model runner patch")
+            base, stride, _, _ = self.client.device_slab_info()
+            if any(cache.untyped_storage().data_ptr() != base for cache in kv_caches.values()):
+                raise RuntimeError("vLLM KV cache views do not use the VeriCache slab")
+            self._region_base_ptrs = [base]
+            self._region_block_strides = [stride]
+            self._region_offsets = [0]
+            self._region_sizes = [stride]
+            self._total_bytes_per_block = self._frame_size = stride
+        else:
+            # Mirror vLLM's SimpleCPUOffloadWorker region discovery so FullAttention,
+            # SlidingWindow, Mamba/short-conv, and looped-pass layers are all captured
+            # as raw [num_blocks, block_bytes] byte views in GPU HBM.
+            unique_regions: list[tuple[str, Any, int, int]] = []
+            seen: set[tuple[Any, int]] = set()
+            offset = 0
+            for kv_cache_tensor in self.kv_cache_config.kv_cache_tensors:
+                name = next((n for n in kv_cache_tensor.layers if n in kv_caches), None)
+                if name is None:
                     continue
-                seen.add(key)
-                layer_name = layer_names[idx // groups_per_layer]
-                key_name = (
-                    layer_name
-                    if groups_per_layer == 1
-                    else f"{layer_name}.{idx % groups_per_layer}"
+                num_layers = len(kv_cache_tensor.layers)
+                block_bytes = int(kv_cache_tensor.block_stride)
+                blocks_span = num_blocks * block_bytes
+                layer_outermost = int(kv_cache_tensor.layer_stride) >= blocks_span
+                if layer_outermost:
+                    start = int(kv_cache_tensor.offset)
+                    span = num_layers * int(kv_cache_tensor.layer_stride)
+                    layer_names = kv_cache_tensor.layers
+                else:
+                    start = 0
+                    span = blocks_span
+                    layer_names = kv_cache_tensor.layers[:1]
+
+                cache = kv_caches[name]
+                raw = torch.empty(0, dtype=torch.uint8, device=cache.device).set_(
+                    cache.untyped_storage()
                 )
-                unique_regions.append((key_name, region, offset, block_bytes))
-                offset += block_bytes
+                assert raw.numel() >= start + span, (
+                    f"KV cache {name!r} storage has {raw.numel()} bytes, smaller than "
+                    f"{start + span} bytes required"
+                )
+                regions = raw[start : start + span].view(-1, num_blocks, block_bytes)
+                groups_per_layer, remainder = divmod(len(regions), len(layer_names))
+                assert remainder == 0
+                for idx, region in enumerate(regions):
+                    key = (region.device, region.data_ptr())
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    layer_name = layer_names[idx // groups_per_layer]
+                    key_name = (
+                        layer_name
+                        if groups_per_layer == 1
+                        else f"{layer_name}.{idx % groups_per_layer}"
+                    )
+                    unique_regions.append((key_name, region, offset, block_bytes))
+                    offset += block_bytes
 
-        self._regions = unique_regions
-        self._region_base_ptrs = []
-        self._region_block_strides = []
-        self._region_offsets = []
-        self._region_sizes = []
-        for key_name, region, off, sz in unique_regions:
-            assert region.is_contiguous(), f"Expected contiguous KV region {key_name!r}"
-            self._region_base_ptrs.append(int(region.data_ptr()))
-            self._region_block_strides.append(int(region.stride(0)) * int(region.element_size()))
-            self._region_offsets.append(int(off))
-            self._region_sizes.append(int(sz))
+            self._regions = unique_regions
+            self._region_base_ptrs = []
+            self._region_block_strides = []
+            self._region_offsets = []
+            self._region_sizes = []
+            for key_name, region, off, sz in unique_regions:
+                assert region.is_contiguous(), f"Expected contiguous KV region {key_name!r}"
+                self._region_base_ptrs.append(int(region.data_ptr()))
+                self._region_block_strides.append(int(region.stride(0)) * int(region.element_size()))
+                self._region_offsets.append(int(off))
+                self._region_sizes.append(int(sz))
 
-        self._total_bytes_per_block = offset
-        # VeriCache requires 4096-byte aligned frames for O_DIRECT NVMe io_uring.
-        self._frame_size = _align_up(offset, 4096)
+            self._total_bytes_per_block = offset
+            # VeriCache requires 4096-byte aligned frames for O_DIRECT NVMe io_uring.
+            self._frame_size = _align_up(offset, 4096)
 
         low_pri, high_pri = torch.cuda.Stream.priority_range()
         self._load_stream = torch.cuda.Stream(device=self.device, priority=high_pri)
         self._d2h_stream = torch.cuda.Stream(device=self.device, priority=low_pri)
 
-        gpu_dev = self.device.index if self.device.index is not None else 0
         node_id = int(self.extra_config.get("node_id", 1))
-        hbm_frames = int(self.extra_config.get("hbm_frames", 64))
-        dram_frames = int(self.extra_config.get("dram_frames", 512))
-        nvme_dir = self.extra_config.get("nvme_dir")
-        nvme_frames = int(self.extra_config.get("nvme_frames", 0))
-        if nvme_dir:
-            rank_nvme_dir = os.path.join(str(nvme_dir), f"rank_{gpu_dev}")
-            os.makedirs(rank_nvme_dir, exist_ok=True)
-            if nvme_frames <= 0:
-                nvme_frames = max(dram_frames * 2, 256)
-        else:
-            rank_nvme_dir = None
-            nvme_frames = 0
-
-        rdma_device = self.extra_config.get("rdma_device")
-        rdma_gid_index = int(self.extra_config.get("rdma_gid_index", 0))
-        rdma_windows = int(self.extra_config.get("rdma_windows_per_peer", 32))
-        rdma_max_rd_atomic = int(self.extra_config.get("rdma_max_rd_atomic", 16))
-        raw_peers = self.extra_config.get("peers") or ()
-        peers = [
-            PeerSpec(
-                peer_node_id=int(p["peer_node_id"]),
-                tcp_addr=str(p["tcp_addr"]),
-                is_listener=bool(p.get("is_listener", False)),
-                psn_hint=int(p.get("psn_hint", 0x1000)),
+        if not self._unified_hbm:
+            self.client = _new_cache_client(
+                self.extra_config, gpu_dev, int(self.extra_config.get("hbm_frames", 64)),
+                self._frame_size,
             )
-            for p in raw_peers
-        ]
-
-        logger.warning(
-            "VeriCacheConnector[WORKER]: initializing VeriCacheClient "
-            "(regions=%d, paged_dma=True, block_bytes=%d, frame_size=%d, gpu_dev=%d, "
-            "hbm_frames=%d [%.1f MiB], dram_frames=%d [%.1f MiB], "
-            "nvme_dir=%s, nvme_frames=%d [%.1f MiB], peers=%d, async_io=%s, store_chunk=%d)",
-            len(self._regions),
-            self._total_bytes_per_block,
-            self._frame_size,
-            gpu_dev,
-            hbm_frames,
-            (hbm_frames * self._frame_size) / (1024 * 1024),
-            dram_frames,
-            (dram_frames * self._frame_size) / (1024 * 1024),
-            rank_nvme_dir,
-            nvme_frames,
-            (nvme_frames * self._frame_size) / (1024 * 1024),
-            len(peers),
-            self._async_io,
-            self._store_chunk_size,
-        )
-
-        self.client = VeriCacheClient(
-            node_id=node_id,
-            frame_size=self._frame_size,
-            dram_frames=dram_frames,
-            gpu_device_id=gpu_dev,
-            hbm_frames=hbm_frames,
-            nvme_dir=rank_nvme_dir,
-            nvme_frames=nvme_frames,
-            rdma_device=rdma_device,
-            rdma_gid_index=rdma_gid_index,
-            rdma_windows_per_peer=rdma_windows,
-            rdma_max_rd_atomic=rdma_max_rd_atomic,
-            peers=peers,
-        )
 
         snapshot = self._stats_snapshot(False)
         logger.warning("VeriCacheConnector[WORKER] storage paths %s", json.dumps(snapshot))
 
         par_cfg = getattr(self.vllm_config, "parallel_config", None)
         worker_rank = int(getattr(par_cfg, "rank", 0) or 0) if par_cfg is not None else 0
-        if bool(self.extra_config.get("enable_local_lookup", True)) and worker_rank == 0:
+        if worker_rank == 0 and (
+            self._unified_hbm or self._pd_role is not None
+            or self.extra_config.get("enable_local_lookup", True)
+        ):
             sock_path = _local_lookup_sock_path(self.vllm_config, self.extra_config)
             client_ref = self.client
             has_fast_flags = hasattr(client_ref, "contains_batch_local_flags")
@@ -809,6 +1177,8 @@ class _VeriCacheHmaWorker:
                 _safe_contains,
                 contains_flags_fn=contains_flags_fn,
                 stats_fn=self._stats_snapshot,
+                cache_client=client_ref,
+                synchronize=lambda: torch.cuda.synchronize(self.device),
             )
             self._local_lookup_server.start()
             logger.warning(
@@ -1115,15 +1485,17 @@ class _VeriCacheHmaWorker:
                 with self._io_lock:
                     self._prof_store_put_ms += dt_put_ms
                 committed += n_ok
+                # Legacy callers may submit a DRAM store with a static peer.
+                # vLLM PD uses the request-scoped synchronous plans instead.
                 if self._pd_decode_peer_node_id is not None and n_ok > 0:
-                    pushed = self.client.push_batch_to_peer(
-                        sub_keys[:n_ok], self._pd_decode_peer_node_id
-                    )
-                    if pushed < n_ok:
-                        logger.warning(
-                            "VeriCacheConnector[SAVE] event=%d pushed %d/%d blocks to node %d",
-                            store_event, pushed, n_ok, self._pd_decode_peer_node_id,
+                    if self._pd_push_mode == "dram":
+                        pushed = self.client.push_batch_to_peer(sub_keys[:n_ok], self._pd_decode_peer_node_id)
+                    else:
+                        pushed = self.client.push_batch_to_peer(
+                            sub_keys[:n_ok], self._pd_decode_peer_node_id, mode=self._pd_push_mode,
                         )
+                    if pushed != n_ok:
+                        logger.warning("VeriCache pushed %d/%d legacy store frames", pushed, n_ok)
                 if n_ok < len(sub_keys):
                     logger.warning(
                         "VeriCacheConnector[SAVE] event=%d partial commit %d/%d",
@@ -1258,6 +1630,9 @@ class _VeriCacheHmaWorker:
         meta = self._connector_metadata
         if meta is None:
             return
+        if meta.hbm_step is not None:
+            # Future release RPCs may now fence this step's submitted GPU work.
+            self._hbm_steps_done.append(meta.hbm_step)
         has_per_req = bool(meta.load_reqs)
         has_legacy = meta.load_event >= 0 and bool(meta.load_gpu_blocks)
         if not has_per_req and not has_legacy:
@@ -1329,9 +1704,38 @@ class _VeriCacheHmaWorker:
         import torch
 
         meta = self._connector_metadata
-        if meta is None or meta.store_event < 0:
+        if meta is None:
+            return
+        if meta.hbm_commits or meta.pd_pushes or meta.pd_finishes:
+            assert self.client is not None and self.device is not None
+            # The post-forward hook runs before model step output reaches EngineCore.
+            # Fence all streams (including copy and draft streams) before publication.
+            torch.cuda.synchronize(self.device)
+            if meta.hbm_commits:
+                blocks = list(meta.hbm_commits)
+                if self._pd_role == "prefill":
+                    # Delivery needs published frames in this same worker step.
+                    committed = self.client.hbm_commit_batch(
+                        blocks, list(meta.hbm_commits.values()), keep_pinned=True,
+                    )
+                    if committed != len(blocks):
+                        raise RuntimeError(f"VeriCache committed {committed}/{len(blocks)} HBM blocks")
+                    self._hbm_committed.extend(blocks)
+                else:
+                    self._hbm_ready.extend(blocks)
+            for push in meta.pd_pushes:
+                self._deliver_prefill(push)
+            for push in meta.pd_finishes:
+                self._deliver_prefill(push)
+                self._finished_pd.add(push.req_id)
+        if meta.store_event < 0:
             return
         n_new = len(meta.store_gpu_blocks)
+        if self._pd_role == "decode" and not self._save_decode_cache:
+            with self._io_lock:
+                self._completed_store_events[meta.store_event] = 1
+                self._store_committed_counts[meta.store_event] = 0
+            return
         with self._io_lock:
             self._total_blocks_store_offered += n_new
         if not meta.store_gpu_blocks or self._worker_dead:
@@ -1395,6 +1799,33 @@ class _VeriCacheHmaWorker:
                 self._prof_save_enqueue_ms += dt_enq_ms
             self._execute_store_job(*job)
 
+    def _deliver_prefill(self, push: VeriCachePush) -> None:
+        if self._delivered.get(push.req_id) == push:
+            return
+        assert self.client is not None
+        stream = self._d2h_stream
+        chunk_size = self._store_chunk_size
+        if not self._unified_hbm:
+            chunk_size = min(chunk_size, int(self.extra_config.get("dram_frames", 512)))
+        for start in range(0, len(push.keys), chunk_size):
+            end = start + chunk_size
+            keys = push.keys[start:end]
+            if not self._unified_hbm:
+                committed = self.client.put_gpu_paged_dram_batch(
+                    keys, self._region_base_ptrs, self._region_block_strides,
+                    self._region_offsets, self._region_sizes, push.gpu_blocks[start:end],
+                    cuda_stream=stream.cuda_stream,
+                )
+                if committed != len(keys):
+                    raise RuntimeError(f"Prefill {push.req_id}: staged {committed}/{len(keys)} frames")
+            pushed = self.client.push_batch_to_peer(keys, push.peer, mode=self._pd_push_mode)
+            if pushed != len(keys):
+                raise RuntimeError(
+                    f"Prefill {push.req_id} transfer {push.transfer_id}: Decode node "
+                    f"{push.peer} published {pushed}/{len(keys)} frames"
+                )
+        self._delivered[push.req_id] = push
+
     def get_finished(
         self, finished_req_ids: set[str]
     ) -> tuple[set[str] | None, set[str] | None]:
@@ -1408,7 +1839,17 @@ class _VeriCacheHmaWorker:
                 mk = self._missed_remote_by_req.pop(rid, None)
                 if mk:
                     self._missed_remote_to_report.extend(mk)
-        return None, (done_recv or None)
+        meta = self._connector_metadata
+        if meta is not None:
+            self._seen_pd_finishes.update(
+                push.req_id for push in meta.pd_finishes if push.req_id in finished_req_ids
+            )
+        done_send = self._finished_pd.intersection(self._seen_pd_finishes | finished_req_ids)
+        self._finished_pd.difference_update(done_send)
+        self._seen_pd_finishes.difference_update(done_send)
+        for rid in (finished_req_ids - self._seen_pd_finishes) | done_send:
+            self._delivered.pop(rid, None)
+        return (done_send or None), (done_recv or None)
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         with self._io_lock:
@@ -1422,6 +1863,9 @@ class _VeriCacheHmaWorker:
                 not self._completed_store_events
                 and not self._missed_local_cpu_blocks
                 and not self._missed_remote_to_report
+                and not self._hbm_committed
+                and not self._hbm_ready
+                and not self._hbm_steps_done
             ):
                 return None
             completed = self._completed_store_events
@@ -1432,11 +1876,17 @@ class _VeriCacheHmaWorker:
             self._missed_local_cpu_blocks = set()
             missed_remote = self._missed_remote_to_report
             self._missed_remote_to_report = []
+            hbm_committed, self._hbm_committed = self._hbm_committed, []
+            hbm_ready, self._hbm_ready = self._hbm_ready, []
+            hbm_steps_done, self._hbm_steps_done = self._hbm_steps_done, []
         return VeriCacheWorkerMetadata(
             completed_store_events=completed,
             store_committed_counts=committed,
             missed_local_cpu_blocks=missed_cpu,
             missed_remote_keys=missed_remote,
+            hbm_committed=hbm_committed,
+            hbm_ready=hbm_ready,
+            hbm_steps_done=hbm_steps_done,
         )
 
     def shutdown(self) -> None:
@@ -1495,7 +1945,9 @@ class _VeriCacheHmaWorker:
                 )
             except Exception:
                 pass
-            self.client.close()
+            # DLPack's deleter owns the slab lifetime in unified mode.
+            if not self._unified_hbm:
+                self.client.close()
             self.client = None
 
 
@@ -1522,10 +1974,20 @@ class VeriCacheConnector(KVConnectorBase_V1, SupportsHMA):
     def supports_lookahead_block_hashes(cls, kv_transfer_config: Any) -> bool:
         return True
 
+    @classmethod
+    def get_required_kvcache_layout(cls, vllm_config: Any) -> str | None:
+        transfer = getattr(vllm_config, "kv_transfer_config", None)
+        extra = getattr(transfer, "kv_connector_extra_config", None) or {}
+        return "BLNHC" if extra.get("unified_hbm", False) else None
+
+    @classmethod
+    def supports_sleep_mode(cls, kv_transfer_config: Any) -> bool:
+        extra = getattr(kv_transfer_config, "kv_connector_extra_config", None) or {}
+        return not extra.get("unified_hbm", False)
+
     @property
     def requires_kv_delivery(self) -> bool:
-        # Runs as kv_both best-effort cache: a dropped save is just a future miss.
-        return False
+        return self._pd_role == "prefill"
 
     def __init__(
         self,
@@ -1559,6 +2021,18 @@ class VeriCacheConnector(KVConnectorBase_V1, SupportsHMA):
         transfer_config = getattr(vllm_config, "kv_transfer_config", None)
         extra_config = getattr(transfer_config, "kv_connector_extra_config", None) or {}
         self._pd_role, self._pd_decode_peer_node_id = _pd_config(transfer_config, extra_config)
+        self._pd_push_mode = extra_config.get("pd_push_mode", "dram")
+        _push_mode_id(self._pd_push_mode)
+        self._unified_hbm = bool(extra_config.get("unified_hbm", False))
+        self._save_decode_cache = bool(extra_config.get("save_decode_cache", False))
+        parallel = getattr(vllm_config, "parallel_config", None)
+        if self._unified_hbm and getattr(parallel, "world_size", 1) != 1:
+            raise ValueError("unified HBM requires one GPU worker per EngineCore")
+        self._pd_requests: dict[str, Any] = {}
+        self._pd_planned: set[str] = set()
+        self._pd_finishes: dict[str, VeriCachePush] = {}
+        self._pd_awaiting: set[str] = set()
+        self._hbm_guard: VeriCacheHbmBlockGuard | None = None
 
         # Standalone Scheduler/Worker state
         self._matched_digests: dict[str, list[bytes]] = {}
@@ -1604,6 +2078,11 @@ class VeriCacheConnector(KVConnectorBase_V1, SupportsHMA):
             self._cache_hit_source = CacheHitSource.DISK if has_nvme else CacheHitSource.HOST
 
             if role == KVConnectorRole.SCHEDULER:
+                if self._unified_hbm or self._pd_role is not None or extra_config.get("enable_local_lookup", True):
+                    self._local_lookup_client = _LocalLookupClient(
+                        _local_lookup_sock_path(vllm_config, extra_config),
+                        timeout_s=float(extra_config.get("local_rpc_timeout_s", 2.0)),
+                    )
                 self._init_hma_scheduler(vllm_config, kv_cache_config, extra_config)
             elif role == KVConnectorRole.WORKER:
                 self._hma_worker = _VeriCacheHmaWorker(
@@ -1661,10 +2140,8 @@ class VeriCacheConnector(KVConnectorBase_V1, SupportsHMA):
             self._sched_dir_client = ClusterDirectoryClient(str(dir_addr), node_id)
         self._dedup_remote_stores = bool(extra_config.get("dedup_remote_stores", True))
 
-        lookup_sock_path: str | None = None
-        if bool(extra_config.get("enable_local_lookup", True)):
-            lookup_sock_path = _local_lookup_sock_path(vllm_config, extra_config)
-            self._local_lookup_client = _LocalLookupClient(lookup_sock_path)
+        lookup = getattr(self, "_local_lookup_client", None)
+        lookup_sock_path = lookup._sock_path if lookup else None
 
         logger.warning(
             "VeriCacheConnector[SCHEDULER]: initializing HMA scheduler "
@@ -1681,7 +2158,7 @@ class VeriCacheConnector(KVConnectorBase_V1, SupportsHMA):
         sched_kwargs: dict[str, Any] = {
             "scheduler_block_size": scheduler_block_size,
             "hash_block_size": hash_block_size,
-            "lazy_offload": bool(extra_config.get("lazy_offload", False)),
+            "lazy_offload": bool(extra_config.get("lazy_offload", False)) and not extra_config.get("unified_hbm", False),
             "disk_capacity_bytes": nominal_capacity_bytes if nvme_dir else 0,
             "use_page_cache": False,
         }
@@ -1689,7 +2166,19 @@ class VeriCacheConnector(KVConnectorBase_V1, SupportsHMA):
         if "num_cpu_blocks" in sig.parameters:
             sched_kwargs["num_cpu_blocks"] = max_blocks
 
-        self._hma_scheduler = SimpleCPUOffloadScheduler(
+        scheduler_type = SimpleCPUOffloadScheduler
+        pd_role, _ = _pd_config(getattr(vllm_config, "kv_transfer_config", None), extra_config)
+        if pd_role == "prefill" or (pd_role == "decode" and not extra_config.get("save_decode_cache", False)):
+            class LoadOnlyScheduler(SimpleCPUOffloadScheduler):
+                def prepare_store_specs(self, scheduler_output):
+                    return [], [], [], None
+
+                def _queue_finished_eager_store(self, request, block_ids):
+                    return None
+
+            scheduler_type = LoadOnlyScheduler
+
+        self._hma_scheduler = scheduler_type(
             vllm_config,
             kv_cache_config,
             nominal_capacity_bytes,
@@ -1700,9 +2189,64 @@ class VeriCacheConnector(KVConnectorBase_V1, SupportsHMA):
     # Scheduler-side hooks
     # =======================================================================
 
+    def bind_kv_cache_manager(self, kv_cache_manager: Any) -> None:
+        self._kv_cache_manager = kv_cache_manager
+        self.bind_gpu_block_pool(kv_cache_manager.block_pool)
+
     def bind_gpu_block_pool(self, gpu_block_pool: Any) -> None:
         if self._hma_scheduler is not None:
             self._hma_scheduler.bind_gpu_block_pool(gpu_block_pool)
+        if self._unified_hbm:
+            if not hasattr(gpu_block_pool, "vericache_hbm_guard"):
+                raise RuntimeError("unified HBM requires the VeriCache vLLM BlockPool patch")
+            assert self._local_lookup_client is not None
+            self._hbm_guard = VeriCacheHbmBlockGuard(self._local_lookup_client, gpu_block_pool)
+            gpu_block_pool.vericache_hbm_guard = self._hbm_guard
+
+    def _pd_push_plan(self, request: Any, block_ids: Sequence[Sequence[int]]) -> VeriCachePush:
+        from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id, resolve_block_hashes
+
+        peer, transfer_id = _decode_route(request, self._pd_decode_peer_node_id)
+        manager = self._kv_cache_manager
+        hash_size = manager.block_pool.hash_block_size
+        gpu_blocks, keys = [], []
+        for group, ids in enumerate(block_ids):
+            group_manager = manager.coordinator.single_type_managers[group]
+            block_size = group_manager.block_size
+            spec = getattr(group_manager, "kv_cache_spec", None)
+            if not getattr(spec, "prefix_cacheable", True):
+                continue
+            hashes = resolve_block_hashes(request.block_hashes, hash_size, block_size)
+            for index in range(min(len(hashes), len(ids), request.num_prompt_tokens // block_size)):
+                block = manager.block_pool.blocks[ids[index]]
+                if block.is_null:
+                    continue
+                block_hash = make_block_hash_with_group_id(hashes[index], group)
+                if self._unified_hbm and block.block_hash != block_hash:
+                    continue
+                gpu_blocks.append(block.block_id)
+                keys.append(object_key_from_vllm_block_hash(block_hash))
+        return VeriCachePush(request.request_id, peer, transfer_id, gpu_blocks, keys)
+
+    def _plan_pd_step(self, output: Any) -> tuple[list[VeriCachePush], list[VeriCachePush]]:
+        pushes: list[VeriCachePush] = []
+        if self._pd_role == "prefill":
+            self._pd_planned.difference_update(getattr(output, "preempted_req_ids", None) or ())
+            state = getattr(output, "kv_connector_block_state", None)
+            for rid, tokens in output.num_scheduled_tokens.items():
+                req = self._pd_requests.get(rid)
+                if req is None or rid in self._pd_planned:
+                    continue
+                if req.num_computed_tokens + tokens < req.num_prompt_tokens:
+                    continue
+                ids = state.get_block_ids(rid) if state is not None else self._kv_cache_manager.get_block_ids(rid)
+                if ids is not None:
+                    plan = self._pd_push_plan(req, ids)
+                    pushes.append(plan)
+                    self._pd_planned.add(rid)
+        finishes = list(self._pd_finishes.values())
+        self._pd_finishes.clear()
+        return pushes, finishes
 
     def _cleanup_remote_load_req(self, req_id: str) -> list[ObjectKey]:
         st = self._remote_reqs_to_load.pop(req_id, None)
@@ -1916,6 +2460,8 @@ class VeriCacheConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> None:
         """Record which paged `block_ids` to load from and/or save to VeriCache."""
         if not self._standalone_mode:
+            if self._pd_role == "prefill":
+                self._pd_requests[request.request_id] = request
             if self._hma_scheduler is not None:
                 pending_rem = self._pending_remote_hits.pop(request.request_id, None)
                 if pending_rem is None:
@@ -1983,21 +2529,46 @@ class VeriCacheConnector(KVConnectorBase_V1, SupportsHMA):
                     )
                 )
 
-        # Schedule newly computed suffix full blocks for save_kv_layer.
+        # PD must deliver the whole full-block prefix, including locally reused blocks.
+        save_start = 0 if self._pd_role == "prefill" else num_load_blks
         num_full = min(len(all_digests), len(block_ids))
-        if num_full > num_load_blks:
+        if num_full > save_start:
+            peer, transfer_id = (None, None)
+            if self._pd_role == "prefill":
+                peer, transfer_id = _decode_route(request, self._pd_decode_peer_node_id)
             self._pending_saves.append(
                 BlockTransferSpec(
                     request_id=req_id,
-                    block_ids=block_ids[num_load_blks:num_full],
-                    prefix_digests=all_digests[num_load_blks:num_full],
+                    block_ids=block_ids[save_start:num_full],
+                    prefix_digests=all_digests[save_start:num_full],
+                    decode_peer=peer,
+                    transfer_id=transfer_id,
                 )
             )
 
     def build_connector_meta(self, scheduler_output: Any) -> KVConnectorMetadata:
         if not self._standalone_mode:
+            pd_pushes, pd_finishes = self._plan_pd_step(scheduler_output)
+            hbm_commits = {}
+            hbm_step = None
+            if self._hbm_guard is not None:
+                self._hbm_guard.finish_lookup()
+                for push in pd_pushes:
+                    self._hbm_guard.commit_full_blocks(push.gpu_blocks, push.keys)
+                hbm_commits = self._hbm_guard.take_commits()
+                state = scheduler_output.kv_connector_block_state
+                if state is not None:
+                    hbm_step = self._hbm_guard.take_step(
+                        block
+                        for rid in scheduler_output.num_scheduled_tokens
+                        for group in (state.get_block_ids(rid) or ())
+                        for block in group
+                    )
             if self._hma_scheduler is None:
-                return VeriCacheV1Metadata()
+                return VeriCacheV1Metadata(
+                    hbm_commits=hbm_commits, hbm_step=hbm_step,
+                    pd_pushes=pd_pushes, pd_finishes=pd_finishes,
+                )
 
             raw = self._hma_scheduler.build_connector_meta(scheduler_output)
             gpu_pool = self._hma_scheduler._gpu_block_pool
@@ -2168,6 +2739,10 @@ class VeriCacheConnector(KVConnectorBase_V1, SupportsHMA):
                 store_event=raw.store_event,
                 store_gpu_blocks=store_gpu_blocks,
                 store_keys=store_keys,
+                hbm_commits=hbm_commits,
+                hbm_step=hbm_step,
+                pd_pushes=pd_pushes,
+                pd_finishes=pd_finishes,
                 need_flush=raw.need_flush,
             )
 
@@ -2180,6 +2755,12 @@ class VeriCacheConnector(KVConnectorBase_V1, SupportsHMA):
         return meta
 
     def update_connector_output(self, connector_output: Any) -> None:
+        self._pd_awaiting.difference_update(getattr(connector_output, "finished_sending", None) or ())
+        if self._hbm_guard is not None:
+            wmeta = getattr(connector_output, "kv_connector_worker_meta", None)
+            self._hbm_guard.complete_commits(getattr(wmeta, "hbm_committed", ()))
+            self._hbm_guard.commit_ready(getattr(wmeta, "hbm_ready", ()))
+            self._hbm_guard.complete_steps(getattr(wmeta, "hbm_steps_done", ()))
         if not self._standalone_mode and self._hma_scheduler is not None:
             wmeta = getattr(connector_output, "kv_connector_worker_meta", None)
             completed = getattr(wmeta, "completed_store_events", None) or {}
@@ -2253,34 +2834,39 @@ class VeriCacheConnector(KVConnectorBase_V1, SupportsHMA):
     def request_finished(
         self, request: Any, block_ids: list[int]
     ) -> tuple[bool, Optional[dict[str, Any]]]:
-        if not self._standalone_mode and self._hma_scheduler is not None:
-            req_id = request.request_id
-            self._pending_remote_hits.pop(req_id, None)
-            rem = self._remote_reqs_to_load.get(req_id)
-            if rem is not None:
-                if rem["event"] is not None:
-                    rem["finished"] = True
-                else:
-                    self._cleanup_remote_load_req(req_id)
-            return self._hma_scheduler.request_finished(request, block_ids)
-        return False, None
+        return self.request_finished_all_groups(request, (block_ids,))
 
     def request_finished_all_groups(
         self, request: Any, block_ids: tuple[list[int], ...]
     ) -> tuple[bool, Optional[dict[str, Any]]]:
-        if not self._standalone_mode and self._hma_scheduler is not None:
-            req_id = request.request_id
-            self._pending_remote_hits.pop(req_id, None)
-            rem = self._remote_reqs_to_load.get(req_id)
-            if rem is not None:
-                if rem["event"] is not None:
-                    rem["finished"] = True
-                else:
-                    self._cleanup_remote_load_req(req_id)
-            return self._hma_scheduler.request_finished_all_groups(request, block_ids)
-        return False, None
+        if self._standalone_mode:
+            return False, None
+        req_id = request.request_id
+        self._pending_remote_hits.pop(req_id, None)
+        rem = self._remote_reqs_to_load.get(req_id)
+        if rem is not None:
+            if rem["event"] is not None:
+                rem["finished"] = True
+            else:
+                self._cleanup_remote_load_req(req_id)
+        result = (False, None)
+        if self._hma_scheduler is not None:
+            result = self._hma_scheduler.request_finished_all_groups(request, block_ids)
+        self._pd_requests.pop(req_id, None)
+        self._pd_planned.discard(req_id)
+        if self._pd_role == "prefill" and any(block_ids):
+            status = getattr(getattr(request, "status", None), "name", "")
+            if status not in ("FINISHED_ABORTED", "FINISHED_IGNORED", "FINISHED_ERROR"):
+                # The prompt hand-off already ran in the last prefill step.
+                # Keep the block table intact until the worker reports the receipt.
+                self._pd_finishes[req_id] = self._pd_push_plan(request, block_ids)
+                self._pd_awaiting.add(req_id)
+                return True, None
+        return result
 
     def has_pending_push_work(self) -> bool:
+        if self._pd_awaiting or (self._hbm_guard is not None and self._hbm_guard.has_pending_work):
+            return True
         if not self._standalone_mode and self._hma_scheduler is not None:
             return self._hma_scheduler.has_pending_stores()
         return False
@@ -2444,56 +3030,44 @@ class VeriCacheConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.client is not None
         meta = self._get_connector_metadata()
         assert isinstance(meta, VeriCacheConnectorMetadata)
-        if not meta.saves:
+        if not meta.saves or (self._pd_role == "decode" and not self._save_decode_cache):
             return
 
-        flat_block_ids: list[int] = []
-        flat_digests: list[bytes] = []
-        req_ids: set[str] = set()
-        for spec in meta.saves:
-            req_ids.add(spec.request_id)
-            flat_block_ids.extend(spec.block_ids)
-            flat_digests.extend(spec.prefix_digests)
-
-        if not flat_block_ids:
-            return
-
-        keys = [layer_block_key(d, layer_name) for d in flat_digests]
-        n_blocks = len(flat_block_ids)
         frame_size = self.client.frame_size
-
-        if kv_layer.is_cuda:
-            device = kv_layer.device
-            stream = torch.cuda.current_stream(device).cuda_stream
-            idx_t = torch.tensor(flat_block_ids, dtype=torch.long, device=device)
-            if self.kv_layout == "2_N_...":
-                gathered = kv_layer[:, idx_t].transpose(0, 1).contiguous()
-            else:
-                gathered = kv_layer[idx_t].contiguous()
-            raw_u8 = gathered.view(torch.uint8).reshape(n_blocks, frame_size)
-            base_ptr = raw_u8.data_ptr()
-            src_ptrs = [base_ptr + i * frame_size for i in range(n_blocks)]
-            if self._pd_decode_peer_node_id is None:
-                self.client.put_gpu_batch(keys, src_ptrs, cuda_stream=stream)
-            else:
-                n_blocks = self.client.put_gpu_dram_batch(keys, src_ptrs, cuda_stream=stream)
-        else:
-            for blk_id, key in zip(flat_block_ids, keys):
+        for spec in meta.saves:
+            keys = [layer_block_key(digest, layer_name) for digest in spec.prefix_digests]
+            n_blocks = len(spec.block_ids)
+            if not n_blocks:
+                continue
+            if kv_layer.is_cuda:
+                stream = torch.cuda.current_stream(kv_layer.device).cuda_stream
+                indices = torch.tensor(spec.block_ids, dtype=torch.long, device=kv_layer.device)
                 if self.kv_layout == "2_N_...":
-                    blk = kv_layer[:, blk_id].contiguous()
+                    gathered = kv_layer[:, indices].transpose(0, 1).contiguous()
                 else:
-                    blk = kv_layer[blk_id].contiguous()
-                self.client.put_host(key, blk.view(torch.uint8).numpy().tobytes())
-
-        if self._pd_decode_peer_node_id is not None and n_blocks > 0:
-            pushed = self.client.push_batch_to_peer(keys[:n_blocks], self._pd_decode_peer_node_id)
-            if pushed < n_blocks:
-                logger.warning("VeriCacheConnector[SAVE] pushed %d/%d blocks", pushed, n_blocks)
-
-        if self.on_save_keys_fn is not None and layer_name == self.probe_layer_name:
-            self.on_save_keys_fn(keys)
-
-        self._finished_sending.update(req_ids)
+                    gathered = kv_layer[indices].contiguous()
+                raw = gathered.view(torch.uint8).reshape(n_blocks, frame_size)
+                src = [raw.data_ptr() + i * frame_size for i in range(n_blocks)]
+                if spec.decode_peer is not None and self._pd_push_mode != "gdr":
+                    stored = self.client.put_gpu_dram_batch(keys, src, cuda_stream=stream)
+                else:
+                    stored = self.client.put_gpu_batch(keys, src, cuda_stream=stream)
+                if spec.decode_peer is not None and stored != n_blocks:
+                    raise RuntimeError(f"Prefill {spec.request_id}: staged {stored}/{n_blocks} frames")
+            else:
+                for block, key in zip(spec.block_ids, keys, strict=True):
+                    data = kv_layer[:, block] if self.kv_layout == "2_N_..." else kv_layer[block]
+                    self.client.put_host(key, data.contiguous().view(torch.uint8).numpy().tobytes())
+            if spec.decode_peer is not None:
+                pushed = self.client.push_batch_to_peer(keys, spec.decode_peer, mode=self._pd_push_mode)
+                if pushed != n_blocks:
+                    raise RuntimeError(
+                        f"Prefill {spec.request_id} transfer {spec.transfer_id}: "
+                        f"Decode node {spec.decode_peer} published {pushed}/{n_blocks} frames"
+                    )
+            if self.on_save_keys_fn is not None and layer_name == self.probe_layer_name:
+                self.on_save_keys_fn(keys)
+            self._finished_sending.add(spec.request_id)
 
     def wait_for_save(self) -> None:
         if not self._standalone_mode and self._hma_worker is not None:
@@ -2558,8 +3132,10 @@ __all__ = [
     "SupportsHMA",
     "VeriCacheConnector",
     "VeriCacheConnectorMetadata",
+    "VeriCacheHbmBlockGuard",
     "VeriCacheLoadReqSpec",
     "VeriCacheV1Metadata",
+    "allocate_unified_hbm_buffer",
     "hash_prefix_blocks",
     "layer_block_key",
     "object_key_from_vllm_block_hash",

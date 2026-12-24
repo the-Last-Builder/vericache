@@ -21,7 +21,7 @@ use vericache_core::backends::rdma::protocol::{
 };
 use vericache_core::backends::rdma::pull::PullTarget;
 use vericache_core::backends::rdma::rdma_error;
-use vericache_core::engine::{DistributedEngine, PendingReadGrant};
+use vericache_core::engine::{DeviceWriteReservation, DistributedEngine, PendingReadGrant, WriteTarget};
 use vericache_core::frame::{STATE_EMPTY, STATE_PUBLISHED};
 use vericache_core::kernel::ReadLeaseHandle;
 #[cfg_attr(not(verus_only), allow(unused_imports))]
@@ -59,6 +59,52 @@ struct PendingPeerNvmeFetch {
     nvme_frame: FrameId,
     dram_frame: FrameId,
     ticket: Ticket,
+}
+
+const PUSH_MODE_SHIFT: u32 = 62;
+const PUSH_SEQUENCE_MASK: u64 = (1 << PUSH_MODE_SHIFT) - 1;
+// The reserved mode tag distinguishes a publication acknowledgement from
+// a denial, using the existing write-channel notice format.
+const PUSH_PUBLISHED: u64 = 3 << PUSH_MODE_SHIFT;
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushMode {
+    Dram = 0,
+    Gdr = 1,
+    Auto = 2,
+}
+
+impl TryFrom<u32> for PushMode {
+    type Error = CoreError;
+
+    fn try_from(mode: u32) -> Result<Self, Self::Error> {
+        match mode {
+            0 => Ok(Self::Dram),
+            1 => Ok(Self::Gdr),
+            2 => Ok(Self::Auto),
+            _ => Err(CoreError::InvalidArgument),
+        }
+    }
+}
+
+impl PushMode {
+    fn request_id(self, sequence: u64) -> Result<u64, CoreError> {
+        if sequence > PUSH_SEQUENCE_MASK {
+            return Err(CoreError::SequenceExhausted);
+        }
+        Ok(sequence | (self as u64) << PUSH_MODE_SHIFT)
+    }
+
+    fn targets(self) -> &'static [(WriteTarget, TierKind)] {
+        const HOST: (WriteTarget, TierKind) = (WriteTarget::Host, TierKind::HostDram);
+        const GPU: (WriteTarget, TierKind) = (WriteTarget::GpuGdr, TierKind::GpuVram);
+        match self {
+            Self::Dram => &[HOST],
+            Self::Gdr => &[GPU],
+            Self::Auto => &[GPU, HOST],
+        }
+    }
 }
 
 /// Atomically find and `swap_remove` the first element matching `pred` without
@@ -219,6 +265,9 @@ where
     deferred_transient_remote: Vec<(ObjectKey, TierKind, FrameId)>,
     transient_donor_nvme: HashMap<FrameId, ObjectKey>,
     local_index: HashMap<ObjectKey, [Option<FrameId>; 3]>,
+    hbm_null: Option<DeviceWriteReservation>,
+    hbm_writes: HashMap<u32, DeviceWriteReservation>,
+    hbm_reads: HashMap<u32, Vec<(ReadLeaseHandle, Tracked<ShareCap>)>>,
     nvme_promo_filter: NvmePromoFilter,
     probe_buf: Vec<usize>,
     cooperative_revoke_spin_budget: u32,
@@ -279,6 +328,9 @@ where
             deferred_transient_remote: Vec::new(),
             transient_donor_nvme: HashMap::new(),
             local_index: HashMap::new(),
+            hbm_null: None,
+            hbm_writes: HashMap::new(),
+            hbm_reads: HashMap::new(),
             nvme_promo_filter: NvmePromoFilter::new(),
             probe_buf: Vec::new(),
             cooperative_revoke_spin_budget: 256,
@@ -312,6 +364,241 @@ where
 
     pub fn frame_size(&self) -> usize {
         self.frame_size
+    }
+
+    pub fn device_slab_info(&self) -> Option<(usize, usize, u32, FrameId)> {
+        self.engine.device_slab_info()
+    }
+
+    pub fn reserve_hbm_null_frame(&mut self) -> Result<bool, CacheError> {
+        if self.hbm_null.is_some() {
+            return Ok(false);
+        }
+        let (_, _, _, first) = self.device_slab_info().ok_or(CoreError::UnsupportedTier)?;
+        if self.engine.core().frame_state(first) != Some(STATE_EMPTY) {
+            return Err(CoreError::WouldConflict.into());
+        }
+        // The frozen ready queue pops the last frame first. Hold the other
+        // reservations until frame 0 is reached, then restore their queue order.
+        let mut bypassed = Vec::new();
+        let null = loop {
+            match self.engine.begin_device_write(ObjectKey([0; 4])) {
+                Ok(reservation) if reservation.frame() == first => break Ok(reservation),
+                Ok(reservation) => bypassed.push(reservation),
+                Err(error) => break Err(error),
+            }
+        };
+        for reservation in bypassed.into_iter().rev() {
+            self.engine.abort_device_write(reservation);
+        }
+        self.hbm_null = Some(null?);
+        Ok(true)
+    }
+
+    fn hbm_frame(&self, block: u32) -> Option<FrameId> {
+        let (_, _, count, first) = self.device_slab_info()?;
+        (block != 0 && block < count).then(|| FrameId(first.0 + block))
+    }
+
+    pub fn hbm_acquire_batch(&mut self, count: usize) -> Result<Vec<u32>, CacheError> {
+        let (_, _, frames, first) = self.device_slab_info().ok_or(CoreError::UnsupportedTier)?;
+        if self.hbm_null.is_none() {
+            return Err(CoreError::WouldConflict.into());
+        }
+        let mut blocks = Vec::with_capacity(count.min(frames as usize - 1));
+        for _ in 0..count {
+            let reservation = match self.ensure_tier_space(TierKind::GpuVram).and_then(|()| {
+                self.engine.begin_device_write(ObjectKey([0; 4])).map_err(CacheError::Core)
+            }) {
+                Ok(reservation) => reservation,
+                Err(CacheError::Core(CoreError::CapacityExhausted)) => break,
+                Err(error) => {
+                    self.hbm_release_batch(&blocks)?;
+                    return Err(error);
+                }
+            };
+            let block = reservation.frame().0 - first.0;
+            debug_assert_ne!(block, 0);
+            self.hbm_writes.insert(block, reservation);
+            blocks.push(block);
+        }
+        Ok(blocks)
+    }
+
+    pub fn hbm_commit_batch(
+        &mut self,
+        blocks: &[u32],
+        keys: &[ObjectKey],
+        keep_pinned: bool,
+    ) -> Result<usize, CacheError> {
+        let mut unique = HashSet::new();
+        if blocks.len() != keys.len()
+            || blocks.iter().any(|block| !unique.insert(*block) || !self.hbm_writes.contains_key(block))
+        {
+            return Err(CoreError::InvalidArgument.into());
+        }
+        if keep_pinned && self.engine.core().free_lease_count() < blocks.len() {
+            return Err(CoreError::CapacityExhausted.into());
+        }
+        let mut committed = 0;
+        for (&block, &key) in blocks.iter().zip(keys) {
+            let reservation = self.hbm_writes.remove(&block).unwrap();
+            let result = self.engine.commit_device_write(
+                Tracked(self.caps.instance.borrow()), reservation, key,
+            );
+            let (_, frame) = match result {
+                Ok(value) => value,
+                Err(error) if committed == 0 => return Err(error.into()),
+                Err(_) => break,
+            };
+            if keep_pinned && !self.pin_hbm_frame(block, frame)? {
+                return Err(CoreError::WouldConflict.into());
+            }
+            self.publish_hbm_frame(key, frame);
+            self.stats.put_attempts += 1;
+            self.stats.puts += 1;
+            committed += 1;
+        }
+        Ok(committed)
+    }
+
+    fn publish_hbm_frame(&mut self, key: ObjectKey, frame: FrameId) {
+        let old = self.local_index.get(&key).and_then(|entry| entry[0]);
+        self.index_insert(TierKind::GpuVram, key, frame);
+        self.policy.eviction.on_insert(TierKind::GpuVram, key, frame);
+        if let Some(old) = old.filter(|&old| old != frame) {
+            self.reclaim_superseded_hbm_frame(key, old);
+        }
+    }
+
+    fn reclaim_superseded_hbm_frame(&mut self, key: ObjectKey, frame: FrameId) {
+        if let Some(tier) = self.engine.device_tier()
+            && self.frame_matches_key_tier(key, frame, tier)
+            && self.local_index.get(&key).and_then(|entry| entry[0]) != Some(frame)
+            && !self.frame_has_active_leases(frame)
+        {
+            let _ = self.drain_victim(frame);
+            let _ = self.reclaim_draining(tier, 16);
+        }
+    }
+
+    fn pin_hbm_frame(&mut self, block: u32, frame: FrameId) -> Result<bool, CacheError> {
+        let lease = self.engine.get_lease_gpu_by_frame(
+            Tracked(self.caps.instance.borrow()),
+            Tracked(self.caps.shares.borrow_mut()),
+            frame,
+        )?;
+        if let Some(lease) = lease {
+            self.hbm_reads.entry(block).or_default().push((lease.handle, lease.cap));
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn hbm_pin_batch(&mut self, blocks: &[u32]) -> Result<usize, CacheError> {
+        let mut pinned = 0;
+        for &block in blocks {
+            let Some(frame) = self.hbm_frame(block) else { break };
+            if self.engine.core().free_lease_count() == 0 {
+                break;
+            }
+            match self.pin_hbm_frame(block, frame) {
+                Ok(true) => pinned += 1,
+                Ok(false) => break,
+                Err(error) => {
+                    self.hbm_release_batch(&blocks[..pinned])?;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(pinned)
+    }
+
+    pub fn hbm_release_batch(&mut self, blocks: &[u32]) -> Result<(), CacheError> {
+        if blocks.iter().any(|&block| self.hbm_frame(block).is_none()) {
+            return Err(CoreError::InvalidArgument.into());
+        }
+        for &block in blocks {
+            if let Some(reads) = self.hbm_reads.get_mut(&block) {
+                let (handle, cap) = reads.pop().unwrap();
+                if reads.is_empty() {
+                    self.hbm_reads.remove(&block);
+                }
+                self.release_local_lease_raw(handle, cap, Ticket::NONE)?;
+                let frame = self.hbm_frame(block).unwrap();
+                if let Some(key) = self.engine.core().frame_bound_key(frame) {
+                    self.reclaim_superseded_hbm_frame(key, frame);
+                }
+            } else if let Some(reservation) = self.hbm_writes.remove(&block) {
+                self.engine.abort_device_write(reservation);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn hbm_lookup_blocks(&mut self, keys: &[ObjectKey]) -> Result<Vec<u32>, CacheError> {
+        let (_, _, _, first) = self.device_slab_info().ok_or(CoreError::UnsupportedTier)?;
+        let tier = self.engine.device_tier().unwrap();
+        let mut blocks = Vec::with_capacity(keys.len());
+        for &key in keys {
+            let mut block = 0;
+            if self.engine.core().free_lease_count() != 0
+                && let Some(frame) = self.lookup_tier_fast(key, TierKind::GpuVram, tier)
+                && frame != first
+            {
+                let candidate = frame.0 - first.0;
+                match self.pin_hbm_frame(candidate, frame) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        block = candidate;
+                        self.policy.eviction.on_access(TierKind::GpuVram, key, frame);
+                    }
+                    Err(error) => {
+                        blocks.retain(|&block| block != 0);
+                        self.hbm_release_batch(&blocks)?;
+                        return Err(error);
+                    }
+                }
+            }
+            blocks.push(block);
+        }
+        Ok(blocks)
+    }
+
+    pub fn hbm_free_count(&self) -> Result<usize, CacheError> {
+        let (_, _, count, first) = self.device_slab_info().ok_or(CoreError::UnsupportedTier)?;
+        let tier = self.engine.device_tier().unwrap();
+        let ready = self.engine.core().tier_ready_count(tier).unwrap();
+        let first_is_ready = self.engine.core().frame_state(first) == Some(STATE_EMPTY);
+        let evictable = (1..count)
+            .map(|block| FrameId(first.0 + block))
+            .filter(|&frame| self.engine.core().frame_state(frame) == Some(STATE_PUBLISHED)
+                && !self.frame_has_active_leases(frame))
+            .count();
+        Ok(ready.saturating_sub(usize::from(first_is_ready)) + evictable)
+    }
+
+    /// Invalidate published HBM contents when vLLM resets its prefix cache.
+    pub fn reset_hbm_prefix_cache(&mut self) -> Result<(), CacheError> {
+        let (_, _, count, first) = self.device_slab_info().ok_or(CoreError::UnsupportedTier)?;
+        if self.hbm_null.is_none() || self.hbm_free_count()? != count as usize - 1 {
+            return Err(CoreError::WouldConflict.into());
+        }
+        let tier = self.engine.device_tier().unwrap();
+        for block in 1..count {
+            let frame = FrameId(first.0 + block);
+            if self.engine.core().frame_state(frame) != Some(STATE_PUBLISHED) {
+                continue;
+            }
+            let key = self.engine.core().frame_bound_key(frame).ok_or(CoreError::InvalidArgument)?;
+            self.drain_victim(frame)?;
+            if self.local_index.get(&key).and_then(|entry| entry[0]) == Some(frame) {
+                self.remove_evicted_frame(key, TierKind::GpuVram, frame);
+            }
+        }
+        self.reclaim_draining(tier, count as usize);
+        Ok(())
     }
 
     /// Returns `true` when the `HostBackend` DRAM slab is pinned for device DMA.
@@ -1577,6 +1864,9 @@ where
         let Some(frame) = self.lookup_tier_fast(key, tier, tid) else {
             return Ok(false);
         };
+        if tier == TierKind::GpuVram && self.hbm_null.is_some() && self.frame_has_active_leases(frame) {
+            return Ok(false);
+        }
         if tier == TierKind::LocalNvme {
             if let Some(df) = self.lookup_tier_fast(key, TierKind::HostDram, self.engine.host_tier()) {
                 self.promote_donor_nvme_frame(key, df);
@@ -1687,21 +1977,62 @@ where
         Ok(())
     }
 
-    /// Push a resident Host DRAM frame using a one-sided WRITE and visibility read.
-    pub fn push_to_peer(&mut self, peer_idx: usize, key: ObjectKey) -> Result<bool, CacheError> {
-        let Some(peer) = self.write_peers.get_mut(peer_idx).and_then(Option::as_mut) else {
+    fn push_source(
+        &mut self, key: ObjectKey, mode: PushMode, has_gpu_mr: bool,
+    ) -> Result<Option<(WriteTarget, TierId)>, CacheError> {
+        let host = self.engine.host_tier();
+        let dram = self.engine.lookup_tier(key, host);
+        let gpu = self.engine.device_tier();
+        let hbm = gpu.and_then(|tier| self.engine.lookup_tier(key, tier));
+        if mode != PushMode::Dram && has_gpu_mr && let Some(tier) = gpu {
+            if hbm.is_some() {
+                return Ok(Some((WriteTarget::GpuGdr, tier)));
+            }
+            if mode == PushMode::Gdr && let Some((frame, _)) = dram {
+                self.try_promote_dram_to_gpu(key, frame)?;
+                return Ok(Some((WriteTarget::GpuGdr, tier)));
+            }
+        }
+        if mode == PushMode::Gdr {
+            return Ok(None);
+        }
+        if dram.is_none() {
+            let Some((frame, _)) = hbm else { return Ok(None) };
+            self.ensure_tier_space(TierKind::HostDram)?;
+            let (_, host_frame) = self.copy_hop_internal(frame, host)?;
+            self.index_insert(TierKind::HostDram, key, host_frame);
+            self.policy.eviction.on_insert(TierKind::HostDram, key, host_frame);
+        }
+        Ok(Some((WriteTarget::Host, host)))
+    }
+
+    /// Push a resident frame and wait for Decode publication after LOCAL_INV.
+    pub fn push_to_peer(
+        &mut self, peer_idx: usize, key: ObjectKey, mode: PushMode,
+    ) -> Result<bool, CacheError> {
+        self.push_one(peer_idx, key, mode, true)
+    }
+
+    fn push_one(
+        &mut self, peer_idx: usize, key: ObjectKey, mode: PushMode, wait_published: bool,
+    ) -> Result<bool, CacheError> {
+        let Some(peer) = self.write_peers.get(peer_idx).and_then(Option::as_ref) else {
             return Err(CoreError::InvalidArgument.into());
         };
         if peer.failed {
             return Err(CoreError::WouldConflict.into());
         }
-        let Some((_, version)) = self.engine.lookup_tier(key, self.engine.host_tier()) else {
+        let has_gpu_mr = self.peer_metas[peer_idx].supports_gdr;
+        let Some((source, tier)) = self.push_source(key, mode, has_gpu_mr)? else {
             return Ok(false);
         };
-        let request_id = peer.next_request_id;
-        peer.next_request_id = request_id
-            .checked_add(1)
-            .ok_or(CoreError::SequenceExhausted)?;
+        let Some((_, version)) = self.engine.lookup_tier(key, tier) else {
+            return Ok(false);
+        };
+        let peer = self.write_peers[peer_idx].as_mut().unwrap();
+        let request_id = mode.request_id(peer.next_request_id)?;
+        peer.next_request_id += 1;
+        let published_id = PUSH_PUBLISHED | (request_id & PUSH_SEQUENCE_MASK);
         self.engine.send_write_control_to(
             peer_idx,
             &mut peer.channel,
@@ -1715,6 +2046,7 @@ where
         peer.waiting_request = Some(request_id);
         let result = (|| {
             let deadline = Instant::now() + Duration::from_secs(2);
+            let mut written = false;
             loop {
                 self.poll_peers_nonblocking()?;
                 let peer = self.write_peers[peer_idx].as_mut().unwrap();
@@ -1726,8 +2058,7 @@ where
                         pending.meta.request_id == request_id
                     })
                 {
-                    let source = self.engine.lookup_tier(key, self.engine.host_tier());
-                    let frame = source
+                    let frame = self.engine.lookup_tier(key, tier)
                         .filter(|(_, current)| *current == version)
                         .map(|(frame, _)| frame);
                     if let Some(frame) = frame.filter(|_| {
@@ -1738,20 +2069,36 @@ where
                             && peer.qp.is_ready_to_send()
                             && peer.qp.effective_max_rd_atomic_exec() != 0
                     }) {
-                        let result = self.engine.push_host_frame_to_peer(
-                            peer_idx,
-                            &mut peer.channel,
-                            &mut peer.qp,
-                            &mut peer.cq,
-                            &peer.slab,
-                            frame,
-                            pending.grant,
-                            &peer.flush_mr.as_slice(),
-                            None,
-                            Tracked(peer.flush_token.borrow_mut()),
-                            Tracked(self.caps.shares.borrow_mut()),
-                            Tracked(self.caps.instance.borrow()),
-                        );
+                        let result = match source {
+                            WriteTarget::Host => self.engine.push_host_frame_to_peer(
+                                peer_idx,
+                                &mut peer.channel,
+                                &mut peer.qp,
+                                &mut peer.cq,
+                                &peer.slab,
+                                frame,
+                                pending.grant,
+                                &peer.flush_mr.as_slice(),
+                                None,
+                                Tracked(peer.flush_token.borrow_mut()),
+                                Tracked(self.caps.shares.borrow_mut()),
+                                Tracked(self.caps.instance.borrow()),
+                            ),
+                            WriteTarget::GpuGdr => self.engine.push_frame_to_peer(
+                                peer_idx,
+                                source,
+                                &mut peer.channel,
+                                &mut peer.qp,
+                                &mut peer.cq,
+                                frame,
+                                pending.grant,
+                                &peer.flush_mr.as_slice(),
+                                None,
+                                Tracked(peer.flush_token.borrow_mut()),
+                                Tracked(self.caps.shares.borrow_mut()),
+                                Tracked(self.caps.instance.borrow()),
+                            ),
+                        };
                         if let Err(error) = result {
                             if peer.cq.in_flight_count() != 0 || peer.channel.is_closed() {
                                 peer.failed = true;
@@ -1767,7 +2114,11 @@ where
                             return Err(error.into());
                         }
                         self.stats.rdma_writes += 1;
-                        return Ok(true);
+                        if !wait_published {
+                            return Ok(true);
+                        }
+                        written = true;
+                        continue;
                     }
                     self.engine.abort_inbound_write_grant_on_peer(
                         peer_idx,
@@ -1776,7 +2127,10 @@ where
                     )?;
                     return Ok(false);
                 }
-                if pop_matching(&mut peer.pending_push_rejects, |id| *id == request_id).is_some() {
+                if written && pop_matching(&mut peer.pending_push_notices, |id| *id == published_id).is_some() {
+                    return Ok(true);
+                }
+                if pop_matching(&mut peer.pending_push_notices, |id| *id == request_id).is_some() {
                     return Ok(false);
                 }
                 if Instant::now() >= deadline {
@@ -1787,7 +2141,7 @@ where
         })();
         let peer = self.write_peers[peer_idx].as_mut().unwrap();
         peer.waiting_request = None;
-        peer.pending_push_rejects.retain(|id| *id != request_id);
+        peer.pending_push_notices.retain(|id| *id != request_id && *id != published_id);
         if let Some(pending) = pop_matching(&mut peer.pending_inbound_write_grants, |grant| {
             grant.meta.request_id == request_id
         }) {
@@ -1805,10 +2159,23 @@ where
         &mut self,
         peer_idx: usize,
         keys: &[ObjectKey],
+        mode: PushMode,
     ) -> Result<usize, CacheError> {
         let mut pushed = 0;
         for &key in keys {
-            pushed += usize::from(self.push_to_peer(peer_idx, key)?);
+            pushed += usize::from(self.push_to_peer(peer_idx, key, mode)?);
+        }
+        Ok(pushed)
+    }
+
+    pub(crate) fn push_dram_batch_legacy(
+        &mut self,
+        peer_idx: usize,
+        keys: &[ObjectKey],
+    ) -> Result<usize, CacheError> {
+        let mut pushed = 0;
+        for &key in keys {
+            pushed += usize::from(self.push_one(peer_idx, key, PushMode::Dram, false)?);
         }
         Ok(pushed)
     }
@@ -2352,6 +2719,27 @@ where
     }
 
     fn select_evictable_victim(&mut self, kind: TierKind) -> Option<(ObjectKey, FrameId)> {
+        if kind == TierKind::GpuVram {
+            let mut pinned = Vec::new();
+            let mut seen = HashSet::new();
+            let victim = loop {
+                let Some((key, frame)) = self.policy.eviction.select_victim(kind) else {
+                    break None;
+                };
+                if self.frame_has_active_leases(frame) {
+                    if !seen.insert(frame) {
+                        break None;
+                    }
+                    pinned.push((key, frame));
+                } else {
+                    break Some((key, frame));
+                }
+            };
+            for (key, frame) in pinned {
+                self.policy.eviction.on_access(kind, key, frame);
+            }
+            return victim;
+        }
         if kind != TierKind::HostDram || self.transient_donor_nvme.is_empty() {
             return self.policy.eviction.select_victim(kind);
         }
@@ -2881,8 +3269,11 @@ where
                                 self.admit_write_request(peer_idx, request_id, key, version)?;
                             }
                             Some(ControlPayload::PushReject { request_id }) => {
-                                if peer.waiting_request == Some(request_id) {
-                                    peer.pending_push_rejects.push(request_id);
+                                if peer.waiting_request.is_some_and(|waiting| {
+                                    waiting == request_id
+                                        || (PUSH_PUBLISHED | (waiting & PUSH_SEQUENCE_MASK)) == request_id
+                                }) {
+                                    peer.pending_push_notices.push(request_id);
                                 }
                             }
                             Some(ControlPayload::WriteRevokeNotice { grant_tag }) => {
@@ -2890,7 +3281,7 @@ where
                                     &mut peer.pending_inbound_write_grants,
                                     |pending| pending.grant.tag == grant_tag,
                                 ) {
-                                    peer.pending_push_rejects.push(pending.meta.request_id);
+                                    peer.pending_push_notices.push(pending.meta.request_id);
                                     self.engine.abort_inbound_write_grant_on_peer(
                                         peer_idx,
                                         &mut peer.channel,
@@ -2900,7 +3291,7 @@ where
                             }
                             Some(ControlPayload::ReconnectBarrier { .. }) => {
                                 for pending in peer.pending_inbound_write_grants.drain(..) {
-                                    peer.pending_push_rejects.push(pending.meta.request_id);
+                                    peer.pending_push_notices.push(pending.meta.request_id);
                                     self.engine.abort_inbound_write_grant_on_peer(
                                         peer_idx,
                                         &mut peer.channel,
@@ -2932,6 +3323,7 @@ where
                             .first()
                             .filter(|g| g.grant_tag == release.tag)
                         {
+                            let request_id = grant.request_id;
                             let result = self.engine.complete_write_release_on_peer(
                                 peer_idx,
                                 &peer.qp,
@@ -2947,10 +3339,18 @@ where
                             let committed = result?;
                             peer.active_write_grants.clear();
                             if let Some((frame, key, _)) = committed {
-                                self.policy
-                                    .eviction
-                                    .on_insert(TierKind::HostDram, key, frame);
-                                self.index_insert(TierKind::HostDram, key, frame);
+                                if self.engine.core().frame_tier(frame) == self.engine.device_tier() {
+                                    self.publish_hbm_frame(key, frame);
+                                } else {
+                                    self.policy.eviction.on_insert(TierKind::HostDram, key, frame);
+                                    self.index_insert(TierKind::HostDram, key, frame);
+                                }
+                                let peer = self.write_peers[peer_idx].as_mut().unwrap();
+                                self.engine.send_push_reject_to(
+                                    peer_idx, &mut peer.channel,
+                                    PUSH_PUBLISHED | (request_id & PUSH_SEQUENCE_MASK),
+                                    Tracked(self.caps.instance.borrow()),
+                                )?;
                             }
                         }
                     }
@@ -2975,22 +3375,29 @@ where
             && peer.qp.is_ready_to_send()
             && peer.cq.in_flight_count() == 0
             && peer.next_grant_tag != u64::MAX;
-        let ready = can_grant && self.ensure_tier_space(TierKind::HostDram).is_ok();
-        let peer = self.write_peers[peer_idx].as_mut().unwrap();
-        if ready {
-            if peer.window.is_none() {
-                let pd = peer.qp.protection_domain();
-                peer.window = alloc_window(pd, self.caps.mint_rdma()).ok();
-            }
-            if let Some(window) = &mut peer.window {
+        let mode = PushMode::try_from((request_id >> PUSH_MODE_SHIFT) as u32);
+        if can_grant && let Ok(mode) = mode {
+            for &(target, tier) in mode.targets() {
+                if tier == TierKind::GpuVram && !self.peer_metas[peer_idx].supports_gdr {
+                    continue;
+                }
+                if self.ensure_tier_space(tier).is_err() {
+                    continue;
+                }
+                let peer = self.write_peers[peer_idx].as_mut().unwrap();
+                if peer.window.is_none() {
+                    let pd = peer.qp.protection_domain();
+                    peer.window = alloc_window(pd, self.caps.mint_rdma()).ok();
+                }
+                let Some(window) = &mut peer.window else { break };
                 let tag = peer.next_grant_tag;
                 peer.next_grant_tag += 1;
-                match self.engine.grant_write_to_peer(
+                match self.engine.grant_write_to_peer_on(
                     peer_idx,
+                    target,
                     &mut peer.channel,
                     &peer.qp,
                     &mut peer.cq,
-                    &peer.slab,
                     window,
                     0,
                     tag,
@@ -3004,11 +3411,16 @@ where
                         self.stats.rdma_write_grants += 1;
                         return Ok(());
                     }
-                    Err(CoreError::Backend { .. }) => peer.failed = true,
-                    Err(_) => {}
+                    Err(CoreError::CapacityExhausted | CoreError::UnsupportedTier) => {}
+                    Err(CoreError::Backend { .. }) => {
+                        peer.failed = true;
+                        break;
+                    }
+                    Err(_) => break,
                 }
             }
         }
+        let peer = self.write_peers[peer_idx].as_mut().unwrap();
         self.engine.send_push_reject_to(
             peer_idx,
             &mut peer.channel,
@@ -3868,6 +4280,89 @@ mod tests {
 
     fn key(id: u64) -> ObjectKey {
         ObjectKey([id, id.wrapping_mul(0x9e37_79b9_7f4a_7c15), 0xabcd, 0x1234])
+    }
+
+    #[test]
+    fn push_request_mode_uses_the_reserved_high_bits() {
+        use vericache_core::backends::rdma::protocol::encode_control_payload;
+
+        for (bits, mode) in [PushMode::Dram, PushMode::Gdr, PushMode::Auto].into_iter().enumerate() {
+            for seq in [1, PUSH_SEQUENCE_MASK] {
+                let request_id = mode.request_id(seq).unwrap();
+                let wire = encode_control_payload(ControlPayload::PushRequest {
+                    request_id,
+                    key: key(17),
+                    version: VersionId { origin_node: 1, seq: 1 },
+                });
+                let Some(ControlPayload::PushRequest { request_id: decoded, .. }) = decode_control_payload(&wire) else {
+                    panic!("expected a PushRequest");
+                };
+                assert_eq!(decoded & PUSH_SEQUENCE_MASK, seq);
+                assert_eq!(decoded >> PUSH_MODE_SHIFT, bits as u64);
+                assert_eq!(PushMode::try_from((decoded >> PUSH_MODE_SHIFT) as u32), Ok(mode));
+                assert_ne!(decoded, PUSH_PUBLISHED | seq);
+            }
+        }
+        assert_eq!(PushMode::Auto.request_id(PUSH_SEQUENCE_MASK + 1), Err(CoreError::SequenceExhausted));
+        assert_eq!(PushMode::try_from(3), Err(CoreError::InvalidArgument));
+    }
+
+    #[test]
+    fn push_modes_choose_available_tiers_in_order() -> Result<(), CacheError> {
+        let destination = |mode: PushMode, gpu_ready| {
+            mode.targets().iter().find_map(|&(_, tier)| {
+                (tier == TierKind::HostDram || gpu_ready).then_some(tier)
+            })
+        };
+        assert_eq!(destination(PushMode::Dram, true), Some(TierKind::HostDram));
+        assert_eq!(destination(PushMode::Gdr, true), Some(TierKind::GpuVram));
+        assert_eq!(destination(PushMode::Gdr, false), None);
+        assert_eq!(destination(PushMode::Auto, true), Some(TierKind::GpuVram));
+        assert_eq!(destination(PushMode::Auto, false), Some(TierKind::HostDram));
+
+        VeriCache::<NoTransport, _, _, _>::with_session(
+            StorageConfig::new(0, 4096, 2),
+            Vec::new(),
+            DefaultPolicy::default(),
+            |cache| {
+                let k = key(17);
+                cache.put_host(k, &[7; 4096])?;
+                let host = cache.engine.host_tier();
+                for mode in [PushMode::Dram, PushMode::Auto] {
+                    assert!(matches!(cache.push_source(k, mode, false)?, Some((WriteTarget::Host, tier)) if tier == host));
+                }
+                assert!(cache.push_source(k, PushMode::Gdr, false)?.is_none());
+                assert!(cache.push_source(key(18), PushMode::Auto, false)?.is_none());
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn verified_ready_queue_allows_holding_the_first_frame_and_restoring_the_rest() {
+        // Host and device writes reserve through the same frozen ready queue.
+        VeriCache::<NoTransport, _, _, _>::with_session(
+            StorageConfig::new(0, 4096, 3),
+            Vec::new(),
+            DefaultPolicy::default(),
+            |cache| {
+                let top = cache.engine.begin_host_write(key(0))?;
+                let middle = cache.engine.begin_host_write(key(0))?;
+                let first = cache.engine.begin_host_write(key(0))?;
+                let top_id = top.frame();
+                let first_id = first.frame();
+                assert_eq!(first_id.0 + 2, top_id.0);
+                assert_eq!(first_id.0 + 1, middle.frame().0);
+                cache.engine.abort_host_write(middle);
+                cache.engine.abort_host_write(top);
+                let next = cache.engine.begin_host_write(key(0))?;
+                assert_eq!(next.frame(), top_id);
+                assert_eq!(cache.engine.core().frame_state(first_id), Some(vericache_core::frame::STATE_INITIALIZING));
+                cache.engine.abort_host_write(next);
+                cache.engine.abort_host_write(first);
+                Ok(())
+            },
+        ).unwrap();
     }
 
     verus! {

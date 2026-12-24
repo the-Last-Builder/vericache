@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 import hashlib
 import struct
-from typing import Iterable, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 from ._ffi import (
     VeriCacheConfigC,
@@ -21,6 +21,93 @@ from ._ffi import (
 )
 
 ObjectKey = tuple[int, int, int, int]
+
+if TYPE_CHECKING:
+    import torch
+
+
+def _push_mode_id(mode: str) -> int:
+    try:
+        return {"dram": 0, "gdr": 1, "auto": 2}[mode]
+    except KeyError:
+        raise ValueError('push mode must be "dram", "gdr", or "auto"') from None
+
+
+def _pack_block_ids(block_ids: Sequence[int]):
+    if any(not 0 < block < 1 << 32 for block in block_ids):
+        raise ValueError("HBM block IDs must be nonzero uint32 values")
+    return (ctypes.c_uint32 * len(block_ids))(*block_ids)
+
+
+class _DLDevice(ctypes.Structure):
+    _fields_ = [("device_type", ctypes.c_int32), ("device_id", ctypes.c_int32)]
+
+
+class _DLDataType(ctypes.Structure):
+    _fields_ = [("code", ctypes.c_uint8), ("bits", ctypes.c_uint8), ("lanes", ctypes.c_uint16)]
+
+
+class _DLTensor(ctypes.Structure):
+    _fields_ = [
+        ("data", ctypes.c_void_p), ("device", _DLDevice), ("ndim", ctypes.c_int32),
+        ("dtype", _DLDataType), ("shape", ctypes.POINTER(ctypes.c_int64)),
+        ("strides", ctypes.POINTER(ctypes.c_int64)), ("byte_offset", ctypes.c_uint64),
+    ]
+
+
+class _DLManagedTensor(ctypes.Structure):
+    pass
+
+
+_DLDeleter = ctypes.CFUNCTYPE(None, ctypes.POINTER(_DLManagedTensor))
+_DLManagedTensor._fields_ = [
+    ("dl_tensor", _DLTensor), ("manager_ctx", ctypes.c_void_p), ("deleter", _DLDeleter),
+]
+_DLPACK_OWNERS: dict[int, tuple[_DLManagedTensor, Any, Any]] = {}
+_DLTENSOR_NAME = b"dltensor"
+_CapsuleDestructor = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+_capsule_new = ctypes.pythonapi.PyCapsule_New
+_capsule_new.argtypes = [ctypes.c_void_p, ctypes.c_char_p, _CapsuleDestructor]
+_capsule_new.restype = ctypes.py_object
+_capsule_valid = ctypes.pythonapi.PyCapsule_IsValid
+_capsule_valid.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+_capsule_valid.restype = ctypes.c_int
+_capsule_ptr = ctypes.pythonapi.PyCapsule_GetPointer
+_capsule_ptr.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+_capsule_ptr.restype = ctypes.c_void_p
+
+
+@_DLDeleter
+def _delete_dlpack(managed):
+    _DLPACK_OWNERS.pop(ctypes.addressof(managed.contents), None)
+
+
+@_CapsuleDestructor
+def _delete_unused_capsule(capsule):
+    if _capsule_valid(capsule, _DLTENSOR_NAME):
+        address = _capsule_ptr(capsule, _DLTENSOR_NAME)
+        _delete_dlpack(ctypes.cast(address, ctypes.POINTER(_DLManagedTensor)))
+
+
+def wrap_cuda_ptr_as_int8_tensor(
+    dev_ptr: int, nbytes: int, device_id: int, owner: Any
+) -> torch.Tensor:
+    """Wrap an owned CUDA allocation as a contiguous int8 tensor via DLPack."""
+    import torch
+
+    if not 0 < dev_ptr < 1 << 64 or not 0 <= nbytes < 1 << 63 or not 0 <= device_id < 1 << 31:
+        raise ValueError("invalid CUDA pointer, byte size, or device ID")
+    shape = (ctypes.c_int64 * 1)(nbytes)
+    tensor = _DLTensor(dev_ptr, _DLDevice(2, device_id), 1, _DLDataType(0, 8, 1), shape, None, 0)
+    managed = _DLManagedTensor(tensor, None, _delete_dlpack)
+    address = ctypes.addressof(managed)
+    _DLPACK_OWNERS[address] = (managed, shape, owner)
+    try:
+        capsule = _capsule_new(address, _DLTENSOR_NAME, _delete_unused_capsule)
+    except BaseException:
+        _DLPACK_OWNERS.pop(address, None)
+        raise
+    return torch.utils.dlpack.from_dlpack(capsule)
 
 
 class HitLocation(IntEnum):
@@ -183,6 +270,7 @@ class VeriCacheClient:
         rdma_windows_per_peer: int = 32,
         rdma_max_rd_atomic: int = 16,
         peers: Sequence[PeerSpec] = (),
+        unified_hbm: bool = False,
     ) -> None:
         if not 0 <= rdma_max_rd_atomic <= 255:
             raise ValueError("rdma_max_rd_atomic must be between 0 and 255")
@@ -220,7 +308,12 @@ class VeriCacheClient:
             num_peers=len(peers),
         )
 
-        handle = self._lib.vericache_create(ctypes.byref(cfg))
+        create = self._lib.vericache_create
+        if unified_hbm:
+            create = getattr(self._lib, "vericache_create_unified_hbm", None)
+            if create is None:
+                raise VeriCacheError("native library lacks unified HBM support")
+        handle = create(ctypes.byref(cfg))
         if not handle:
             raise VeriCacheError(last_error(self._lib))
         self._handle = handle
@@ -654,19 +747,90 @@ class VeriCacheClient:
         return [bytes(mv[i * 32 : (i + 1) * 32]) for i in range(n)]
 
     def push_batch_to_peer(
-        self, keys: Sequence[ObjectKey | bytes], peer_node_id: int
+        self, keys: Sequence[ObjectKey | bytes], peer_node_id: int, mode: str | None = None
     ) -> int:
-        """Return the number of frames pushed to the selected peer."""
+        """Push frames to a peer. An explicit mode waits for peer publication.
+
+        Omitting mode uses the original DRAM ABI, including with older peers.
+        """
         h = self._require_handle()
         if not 0 <= peer_node_id < 1 << 64:
             raise ValueError("peer_node_id must fit in uint64")
-        push = getattr(self._lib, "vericache_push_batch_to_peer", None)
-        if push is None:
-            raise VeriCacheError("native library lacks RDMA WRITE push support")
         pushed = ctypes.c_size_t()
-        if push(h, _pack_keys(keys), len(keys), peer_node_id, ctypes.byref(pushed)) != 0:
-            raise VeriCacheError(last_error(self._lib))
+        args = (_pack_keys(keys), len(keys), peer_node_id)
+        if mode is None:
+            self._native_call("push_batch_to_peer", h, *args, ctypes.byref(pushed))
+        else:
+            self._native_call(
+                "push_batch_to_peer_mode", h, *args, _push_mode_id(mode), ctypes.byref(pushed)
+            )
         return pushed.value
+
+    def _native_call(self, name: str, *args) -> None:
+        call = getattr(self._lib, f"vericache_{name}", None)
+        if call is None:
+            raise VeriCacheError(f"native library lacks {name} support")
+        if call(*args) != 0:
+            raise VeriCacheError(last_error(self._lib))
+
+    def device_slab_info(self) -> tuple[int, int, int, int]:
+        """Return (CUDA base address, frame bytes, frame count, first frame ID)."""
+        outputs = (ctypes.c_size_t(), ctypes.c_size_t(), ctypes.c_uint32(), ctypes.c_uint32())
+        self._native_call("device_slab_info", self._require_handle(), *(ctypes.byref(x) for x in outputs))
+        base, size, count, first = outputs
+        return base.value, size.value, count.value, first.value
+
+    def hbm_reserve_null_block(self) -> None:
+        self._native_call("hbm_reserve_null_block", self._require_handle())
+
+    def hbm_acquire_batch(self, count: int) -> list[int]:
+        if not 0 <= count <= 0xFFFFFFFF:
+            raise ValueError("HBM block count must fit in uint32")
+        blocks = (ctypes.c_uint32 * count)()
+        acquired = ctypes.c_size_t()
+        self._native_call("hbm_acquire_batch", self._require_handle(), count, blocks, ctypes.byref(acquired))
+        return blocks[:acquired.value]
+
+    def hbm_commit_batch(
+        self, block_ids: Sequence[int], keys: Sequence[ObjectKey | bytes],
+        cuda_stream: int = 0, *, keep_pinned: bool = True,
+    ) -> int:
+        if len(block_ids) != len(keys):
+            raise ValueError("block_ids and keys must have the same length")
+        committed = ctypes.c_size_t()
+        self._native_call(
+            "hbm_commit_batch", self._require_handle(), _pack_block_ids(block_ids),
+            _pack_keys(keys), len(keys), cuda_stream, int(keep_pinned), ctypes.byref(committed),
+        )
+        return committed.value
+
+    def hbm_pin_batch(self, block_ids: Sequence[int]) -> int:
+        pinned = ctypes.c_size_t()
+        self._native_call(
+            "hbm_pin_batch", self._require_handle(), _pack_block_ids(block_ids),
+            len(block_ids), ctypes.byref(pinned),
+        )
+        return pinned.value
+
+    def hbm_release_batch(self, block_ids: Sequence[int], cuda_stream: int = 0) -> None:
+        self._native_call(
+            "hbm_release_batch", self._require_handle(), _pack_block_ids(block_ids),
+            len(block_ids), cuda_stream,
+        )
+
+    def hbm_lookup_blocks(self, keys: Sequence[ObjectKey | bytes]) -> list[int]:
+        """Return one leased block ID per key, with 0 indicating a miss."""
+        blocks = (ctypes.c_uint32 * len(keys))()
+        self._native_call("hbm_lookup_blocks", self._require_handle(), _pack_keys(keys), len(keys), blocks)
+        return list(blocks)
+
+    def hbm_free_count(self) -> int:
+        free = ctypes.c_size_t()
+        self._native_call("hbm_free_count", self._require_handle(), ctypes.byref(free))
+        return free.value
+
+    def hbm_reset_prefix_cache(self) -> None:
+        self._native_call("hbm_reset_prefix_cache", self._require_handle())
 
     def revoke_peer_writes(
         self, peer_node_id: int, unilateral_only: bool = False
@@ -744,4 +908,5 @@ __all__ = [
     "WriteStats",
     "key_from_bytes",
     "key_from_u64",
+    "wrap_cuda_ptr_as_int8_tensor",
 ]

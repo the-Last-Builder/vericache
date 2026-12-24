@@ -120,6 +120,10 @@ def load_lib() -> ctypes.CDLL:
 
     lib.vericache_create.argtypes = [ctypes.POINTER(VeriCacheConfigC)]
     lib.vericache_create.restype = ctypes.c_void_p
+    create_unified = getattr(lib, "vericache_create_unified_hbm", None)
+    if create_unified is not None:
+        create_unified.argtypes = [ctypes.POINTER(VeriCacheConfigC)]
+        create_unified.restype = ctypes.c_void_p
 
     lib.vericache_destroy.argtypes = [ctypes.c_void_p]
     lib.vericache_destroy.restype = None
@@ -312,6 +316,29 @@ def load_lib() -> ctypes.CDLL:
         ctypes.POINTER(VeriCacheStatsC),
     ]
     lib.vericache_path_stats.restype = ctypes.c_int32
+
+    handle = ctypes.c_void_p
+    size = ctypes.c_size_t
+    u32 = ctypes.c_uint32
+    u64 = ctypes.c_uint64
+    ptr = ctypes.POINTER
+    additions = {
+        "push_batch_to_peer_mode": [handle, ptr(u64), size, u64, u32, ptr(size)],
+        "device_slab_info": [handle, ptr(size), ptr(size), ptr(u32), ptr(u32)],
+        "hbm_reserve_null_block": [handle],
+        "hbm_acquire_batch": [handle, size, ptr(u32), ptr(size)],
+        "hbm_commit_batch": [handle, ptr(u32), ptr(u64), size, size, ctypes.c_int32, ptr(size)],
+        "hbm_pin_batch": [handle, ptr(u32), size, ptr(size)],
+        "hbm_release_batch": [handle, ptr(u32), size, size],
+        "hbm_lookup_blocks": [handle, ptr(u64), size, ptr(u32)],
+        "hbm_free_count": [handle, ptr(size)],
+        "hbm_reset_prefix_cache": [handle],
+    }
+    for name, argtypes in additions.items():
+        symbol = getattr(lib, f"vericache_{name}", None)
+        if symbol is not None:
+            symbol.argtypes = argtypes
+            symbol.restype = ctypes.c_int32
 
     _LIB = lib
     return lib

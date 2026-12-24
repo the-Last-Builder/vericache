@@ -453,7 +453,7 @@ pub(super) struct WritePeer<'a, T: ByteTransport> {
     pub next_grant_tag: u64,
     pub active_write_grants: Vec<ActiveWriteGrant>,
     pub pending_inbound_write_grants: Vec<PendingInboundWriteGrant>,
-    pub pending_push_rejects: Vec<u64>,
+    pub pending_push_notices: Vec<u64>,
     pub waiting_request: Option<u64>,
     pub revoking: bool,
     pub last_quarantined_tag: Option<u64>,
@@ -743,9 +743,17 @@ impl<'s, RT: DeviceRuntime> AttachedStorage<'s, RT> {
                 )
                 .map_err(CacheError::Core)?;
 
-                if let Some(backend) = device {
-                    RT::register_device_slab(backend, &mut rdma, &core, pd, flags)?;
-                }
+                let supports_gdr = if let Some(backend) = device {
+                    match RT::register_device_slab(backend, &mut rdma, &core, pd, flags) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            eprintln!("[VeriCache] GPU MR unavailable for peer {}: {error}", link.peer_node_id);
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
 
                 let write_peer = if let Some(transport) = link.write_transport {
                     let (buffer, flush_token) = write_flush.next().expect("one flush buffer per WRITE peer");
@@ -776,7 +784,7 @@ impl<'s, RT: DeviceRuntime> AttachedStorage<'s, RT> {
                         next_request_id: 1, next_grant_tag: 1,
                         active_write_grants: Vec::new(),
                         pending_inbound_write_grants: Vec::new(),
-                        pending_push_rejects: Vec::new(),
+                        pending_push_notices: Vec::new(),
                         waiting_request: None, revoking: false, last_quarantined_tag: None,
                         reconnect_psn: psn, reconnecting: false, failed: false,
                     })
@@ -789,7 +797,7 @@ impl<'s, RT: DeviceRuntime> AttachedStorage<'s, RT> {
                 peer_metas.push(PeerMeta {
                     index: idx,
                     node_id: link.peer_node_id,
-                    supports_gdr: device.is_some(),
+                    supports_gdr,
                     supports_host_rdma: true,
                 });
             }

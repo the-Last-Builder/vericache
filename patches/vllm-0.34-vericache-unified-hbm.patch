@@ -1,0 +1,182 @@
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -831,6 +831,21 @@
+         allocate_fn = None
+         if self.extensible_kv_cache is not None:
+             allocate_fn = self.extensible_kv_cache.allocate
++        transfer = self.vllm_config.kv_transfer_config
++        if (
++            not is_profiling
++            and transfer is not None
++            and transfer.kv_connector == "VeriCacheConnector"
++            and transfer.kv_connector_extra_config.get("unified_hbm", False)
++        ):
++            from vericache.vllm_connector import allocate_unified_hbm_buffer
++
++            allocate_fn = functools.partial(
++                allocate_unified_hbm_buffer,
++                self.vllm_config,
++                self.kv_cache_config,
++                self.device,
++            )
+ 
+         # Capture warmup providers that depend on allocated KV-cache strides.
+         with self.jit_warmup_registry.activate():
+diff --git a/vllm/v1/core/block_pool.py b/vllm/v1/core/block_pool.py
+--- a/vllm/v1/core/block_pool.py
++++ b/vllm/v1/core/block_pool.py
+@@ -169,4 +169,5 @@
+ 
+         self.metrics_collector = metrics_collector
++        self.vericache_hbm_guard = None
+         # Callbacks for blocks released with ``unpin_blocks`` whose contents
+         # are still being read until the pool reuses them.
+@@ -193,7 +194,18 @@
+                 block_hash, group_id
+             )
+-            block = self.cached_block_hash_to_block.get_one_block(
+-                block_hash_with_group_id
+-            )
++            guard = self.vericache_hbm_guard
++            if guard is None:
++                block = self.cached_block_hash_to_block.get_one_block(
++                    block_hash_with_group_id
++                )
++            else:
++                hit = guard.cached_block(block_hash_with_group_id)
++                if hit is None:
++                    return None
++                block_id, num_tokens = hit
++                block = self.blocks[block_id]
++                if block.ref_cnt == 0 and block.block_hash != block_hash_with_group_id:
++                    self._maybe_evict_cached_block(block)
++                self._insert_block_hash(block_hash_with_group_id, block, num_tokens)
+             if not block:
+                 return None
+@@ -245,4 +257,7 @@
+ 
+         new_block_hashes = block_hashes[num_cached_blocks:]
++        guard = self.vericache_hbm_guard
++        hbm_blocks = []
++        hbm_hashes = []
+         new_hashes: list[ExternalBlockHash] | None = (
+             [] if self.enable_kv_cache_events else None
+@@ -275,6 +290,16 @@
+                 num_tokens=num_hash_tokens,
+             )
++            if guard is not None:
++                hbm_blocks.append(blk.block_id)
++                hbm_hashes.append(block_hash_with_group_id)
+             if new_hashes is not None:
+                 new_hashes.append(maybe_convert_block_hash(block_hash))
++
++        if hbm_blocks:
++            from vericache.vllm_connector import object_key_from_vllm_block_hash
++
++            guard.commit_full_blocks(
++                hbm_blocks, [object_key_from_vllm_block_hash(h) for h in hbm_hashes]
++            )
+ 
+         if self.enable_kv_cache_events:
+@@ -501,5 +526,5 @@
+ 
+         """
+-        if block.is_null:
++        if self.vericache_hbm_guard is not None or block.is_null:
+             return None
+ 
+@@ -694,5 +719,11 @@
+             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
+ 
+-        ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
++        guard = self.vericache_hbm_guard
++        if guard is None:
++            ret = self.free_block_queue.popleft_n(num_blocks)
++        else:
++            ret = [self.blocks[bid] for bid in guard.acquire_blocks(num_blocks)]
++            for block in ret:
++                self.free_block_queue.remove(block)
+ 
+         if self._reuse_watchers:
+@@ -747,4 +778,7 @@
+             if block.ref_cnt == 0:
+                 released.append(block)
++        if self.vericache_hbm_guard is not None:
++            self._notify_reuse(released)
++            self.vericache_hbm_guard.release_blocks([block.block_id for block in released])
+         self.free_block_queue.append_n(released)
+ 
+@@ -781,4 +815,8 @@
+ 
+         """
++        if self.vericache_hbm_guard is not None:
++            self.vericache_hbm_guard.pin_blocks([
++                block.block_id for block in blocks if not block.is_null and block.ref_cnt == 0
++            ])
+         for block in blocks:
+             if block.is_null:
+@@ -832,4 +870,9 @@
+                     blocks_to_evict_last.append(block)
+ 
++        if self.vericache_hbm_guard is not None:
++            released = blocks_to_evict_first + blocks_to_evict_last
++            self._notify_reuse(released)
++            self.vericache_hbm_guard.release_blocks([block.block_id for block in released])
++
+         # Blocks to reuse first are prepended to the front of the free queue.
+         self.free_block_queue.prepend_n(blocks_to_evict_first)
+@@ -877,4 +920,7 @@
+             )
+             return False
++
++        if self.vericache_hbm_guard is not None:
++            self.vericache_hbm_guard.reset_prefix_cache()
+ 
+         # Remove all hashes so that no new blocks will hit. Clear in place: a
+@@ -908,4 +954,6 @@
+ 
+         """
++        if self.vericache_hbm_guard is not None:
++            return self.vericache_hbm_guard.get_num_free_blocks()
+         return self.free_block_queue.num_free_blocks
+ 
+diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -323,4 +323,11 @@
+         # could slightly improve performance in the future.
+         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
++        guard = self.block_pool.vericache_hbm_guard
++        if guard is not None:
++            guard.begin_prefix_lookup(
++                request,
++                [manager.block_size for manager in self.coordinator.single_type_managers],
++                max_cache_hit_length,
++            )
+         computed_blocks, num_new_computed_tokens, num_uncached = (
+             self.coordinator.find_longest_cache_hit(
+@@ -328,4 +335,7 @@
+             )
+         )
++
++        if guard is not None:
++            guard.finish_lookup(block.block_id for group in computed_blocks for block in group)
+ 
+         # When kv_cache_report_mode is "full", emit BlockStored events
+@@ -623,4 +633,6 @@
+             )
+ 
++        if self.block_pool.vericache_hbm_guard is not None:
++            self.block_pool.vericache_hbm_guard.finish_lookup()
+         new_blocks = self.coordinator.allocate_new_blocks(
+             request.request_id,
+@@ -892,4 +904,8 @@
+         ]
+         retained_blocks = [block for pair in pending_copies for block in pair]
++        if self.block_pool.vericache_hbm_guard is not None:
++            self.block_pool.vericache_hbm_guard.stage_step_blocks(
++                block.block_id for block in retained_blocks
++            )
+         return copies, retained_blocks
+ 

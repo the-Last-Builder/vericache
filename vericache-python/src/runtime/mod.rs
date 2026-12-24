@@ -19,7 +19,7 @@ use vericache_core::spec::{CoreError, Ticket, VersionId};
 
 use crate::policy::HitLocation;
 
-pub use cache::{BatchReadSource, VeriCache};
+pub use cache::{BatchReadSource, PushMode, VeriCache};
 #[cfg(feature = "cuda")]
 pub use cuda_runtime::{CudaRuntime, GpuSlot, GpuStream};
 pub use device::{CpuOnlyRuntime, DeviceRuntime, NoDeviceSlot, NoDeviceStream, PinnedHostRegistration};
