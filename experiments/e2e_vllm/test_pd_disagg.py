@@ -447,7 +447,7 @@ def test_connector_config_json_and_common_serving_flags(system):
             assert p2p["kv_connector"] == "MooncakeConnector" and p2p["kv_role"] == role
             assert store["kv_connector"] == "MooncakeStoreConnector"
             assert store["kv_role"] == ("kv_both" if server.role == "prefill" else "kv_consumer")
-            assert p2p["engine_id"] == store["engine_id"] == server.node.engine_id
+            assert "engine_id" not in p2p and "engine_id" not in store
 
 
 def test_only_vericache_workers_resolve_the_overlay(tmp_path):

@@ -240,9 +240,13 @@ def kv_transfer_config(args: argparse.Namespace, server: Server, frame_bytes: in
         return store
     if args.system == "mooncake_multi":
         # MultiConnector asks children in order which one will supply the prefix.
-        store["kv_role"] = "kv_both" if server.role == "prefill" else "kv_consumer"
+        # vLLM 0.34's MultiConnector passes engine_id=... alongside **ktc, so child
+        # configs must inherit the outer engine_id instead of repeating the key.
+        sub_p2p = {k: v for k, v in p2p.items() if k != "engine_id"}
+        sub_store = {k: v for k, v in store.items() if k != "engine_id"}
+        sub_store["kv_role"] = "kv_both" if server.role == "prefill" else "kv_consumer"
         return dict(common, kv_connector="MultiConnector",
-                    kv_connector_extra_config={"connectors": [p2p, store]})
+                    kv_connector_extra_config={"connectors": [sub_p2p, sub_store]})
     raise ValueError(f"Unknown system: {args.system}")
 
 
