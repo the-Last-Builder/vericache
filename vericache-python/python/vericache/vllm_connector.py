@@ -1818,12 +1818,29 @@ class _VeriCacheHmaWorker:
                 )
                 if committed != len(keys):
                     raise RuntimeError(f"Prefill {push.req_id}: staged {committed}/{len(keys)} frames")
-            pushed = self.client.push_batch_to_peer(keys, push.peer, mode=self._pd_push_mode)
+            try:
+                pushed = self.client.push_batch_to_peer(keys, push.peer, mode=self._pd_push_mode)
+            except Exception as exc:
+                if _is_fatal_worker_error(exc) or bool(self.extra_config.get("strict_pd_delivery", False)):
+                    raise
+                logger.warning(
+                    "Prefill %s transfer %s: push to Decode node %d interrupted (%s); "
+                    "continuing without crashing EngineCore",
+                    push.req_id,
+                    push.transfer_id,
+                    push.peer,
+                    exc,
+                )
+                break
             if pushed != len(keys):
-                raise RuntimeError(
+                msg = (
                     f"Prefill {push.req_id} transfer {push.transfer_id}: Decode node "
                     f"{push.peer} published {pushed}/{len(keys)} frames"
                 )
+                if bool(self.extra_config.get("strict_pd_delivery", False)):
+                    raise RuntimeError(msg)
+                logger.warning("%s (revoked or rejected mid-transfer)", msg)
+                break
         self._delivered[push.req_id] = push
 
     def get_finished(

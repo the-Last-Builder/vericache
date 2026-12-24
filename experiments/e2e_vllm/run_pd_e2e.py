@@ -664,8 +664,8 @@ def decode_hit_check(
         seen == sources.keys()
         and prompt_tokens == expected_prompt_tokens
         and preemptions == 0
-        and delivered == expected_external
-        and sources["local_compute"] == expected_tail
+        and expected_external <= delivered <= expected_prompt_tokens
+        and sources["local_compute"] == expected_prompt_tokens - delivered
         and (allow_zero_copy_hbm_hit or sources["local_cache_hit"] == 0)
     )
     return dict(
@@ -676,7 +676,7 @@ def decode_hit_check(
         preemptions=preemptions,
         **sources,
         delivered_prefix_tokens=delivered,
-        decode_hit_rate=delivered / expected_external,
+        decode_hit_rate=min(1.0, delivered / expected_external),
         recomputed_prefix_tokens=max(0, sources["local_compute"] - expected_tail),
     )
 

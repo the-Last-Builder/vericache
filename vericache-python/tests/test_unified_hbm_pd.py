@@ -594,16 +594,18 @@ def test_incomplete_push_cannot_return_a_prefill_step(monkeypatch):
     _, worker = make_prefill_connector(monkeypatch, True)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *_: None)
     worker.client = NS(push_batch_to_peer=lambda *_args, **_kw: 0)
-    worker.bind_connector_metadata(
-        connector.VeriCacheV1Metadata(
-            pd_pushes=[
-                connector.VeriCachePush("req", 12, "transfer", [1], [key_from_u64(1)])
-            ],
-        )
-    )
+    push = connector.VeriCachePush("req", 12, "transfer", [1], [key_from_u64(1)])
+    # Strict mode raises so misconfigured peers fail fast.
+    worker.extra_config["strict_pd_delivery"] = True
+    worker.bind_connector_metadata(connector.VeriCacheV1Metadata(pd_pushes=[push]))
     with pytest.raises(RuntimeError, match="published 0/1 frames"):
         worker.wait_for_save()
     assert worker.get_finished({"req"}) == (None, None)
+    # Default serving mode survives mid-transfer write revocation without crashing EngineCore.
+    worker.extra_config["strict_pd_delivery"] = False
+    worker.bind_connector_metadata(connector.VeriCacheV1Metadata(pd_finishes=[push]))
+    worker.wait_for_save()
+    assert worker.get_finished({"req"}) == ({"req"}, None)
 
 
 @pytest.mark.parametrize("save", [False, True])
