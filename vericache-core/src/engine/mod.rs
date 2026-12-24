@@ -45,7 +45,7 @@ mod routes;
 #[cfg(feature = "cuda")]
 pub use crate::backends::CudaAttachment;
 #[cfg(feature = "rdma")]
-pub use distributed::{DistributedEvent, HostWriteReservation, PendingReadGrant};
+pub use distributed::{DeviceWriteReservation, DistributedEvent, HostWriteReservation, PendingReadGrant, WriteTarget};
 use nvme_storage::nvme_tier;
 pub use nvme_storage::NvmeStorage;
 #[cfg(verus_only)]

@@ -45,3 +45,7 @@ required-features = ["rdma"]
 [[test]]
 name = "rdma_write_e2e"
 required-features = ["rdma"]
+
+[[test]]
+name = "gdr_write_e2e"
+required-features = ["cuda", "rdma"]

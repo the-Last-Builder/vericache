@@ -59,6 +59,40 @@ impl FrameTable {
         }
     }
 
+    pub(crate) fn rebind_initializing_key(
+        &mut self,
+        f: FrameId,
+        key: ObjectKey,
+        Ghost(v): Ghost<KernelView>,
+    )
+        requires
+            old(self).consistent(v),
+            f.0 < old(self).metas.len(),
+            old(self).meta(f).state == STATE_INITIALIZING,
+            !old(self).meta(f).queued(),
+        ensures
+            final(self).consistent(v),
+            final(self).metas == old(self).metas,
+            final(self).same_directory(old(self)),
+            final(self).preserves_initializing(old(self), Some(f)),
+            final(self).same_other_pins(old(self), None),
+            final(self).preserves_fenced_leases(old(self)),
+            final(self).frame(f) == (FrameGhost { bound_key: Some(key), ..old(self).frame(f) }),
+    {
+        assert(self.valid_frame(f, v));
+        self.bindings[f.0 as usize].0 = key;
+        proof {
+            let tracked g = self.ghosts.borrow_mut().tracked_borrow_mut(f.0 as nat);
+            g.bound_key = Some(key);
+        }
+        proof {
+            assert(self.ghosts_spec()@.dom() =~= old(self).ghosts_spec()@.dom());
+            assert(self.valid_frame(f, v));
+            self.queues_unchanged_off_frame(*old(self), f, v);
+            self.restore_frame(*old(self), f, v);
+        }
+    }
+
     fn remove_draining(&mut self, t: usize, index: usize, Ghost(v): Ghost<KernelView>) -> (f:
         FrameId)
         requires

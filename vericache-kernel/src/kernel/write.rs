@@ -222,6 +222,47 @@ impl CacheCore {
         Ok((WriteHandle { frame: f, tier, key, version, slot: Ghost(slot) }, tok))
     }
 
+    /// Change the eventual catalog key of a checked-out initializing frame.
+    pub fn rebind_initializing_key(&mut self, handle: &mut WriteHandle, new_key: ObjectKey)
+        requires
+            old(self).well_formed(),
+            old(self).remote_write_pending(*old(handle)),
+        ensures
+            final(self).well_formed(),
+            final(self).remote_write_pending(*final(handle)),
+            *final(handle) == (WriteHandle { key: new_key, ..*old(handle) }),
+            final(self).frames_spec().same_directory(&old(self).frames_spec()),
+            final(self).frames_spec().preserves_initializing(
+                &old(self).frames_spec(), Some(old(handle).frame),
+            ),
+            final(self).frames_spec().preserves_fenced_leases(&old(self).frames_spec()),
+            final(self).frames_spec().metas_spec() == old(self).frames_spec().metas_spec(),
+            final(self).frames_spec().frame(old(handle).frame)
+                == (FrameGhost { bound_key: Some(new_key), ..old(self).frames_spec().frame(old(handle).frame) }),
+            final(self).node_id_spec() == old(self).node_id_spec(),
+            final(self).tiers_spec() == old(self).tiers_spec(),
+            final(self).timelines_spec() == old(self).timelines_spec(),
+            final(self).ledger_spec() == old(self).ledger_spec(),
+            final(self).catalog_spec() == old(self).catalog_spec(),
+            final(self).active_leases_spec() == old(self).active_leases_spec(),
+            final(self).next_version_seq_spec() == old(self).next_version_seq_spec(),
+            final(self).version_seq_start_spec() == old(self).version_seq_start_spec(),
+            final(self).version_seq_limit_spec() == old(self).version_seq_limit_spec(),
+            final(self).spec_spec() == old(self).spec_spec(),
+            final(self).version_registry_spec() == old(self).version_registry_spec(),
+    {
+        let ghost v = self.kernel_view();
+        self.frames.rebind_initializing_key(handle.frame, new_key, Ghost(v));
+        handle.key = new_key;
+        proof {
+            reveal(FrameTable::same_directory);
+            reveal(FrameTable::same_other_pins);
+            Self::lemma_same_directory_preserves_state(
+                &self.catalog, &old(self).frames, &self.frames, v, v,
+            );
+        }
+    }
+
     /// Re-install the checked-out `SlotToken` and publish `handle.frame` into the
     /// catalog in one atomic transaction.
     pub fn finish_write(

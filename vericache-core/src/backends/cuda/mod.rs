@@ -803,6 +803,23 @@ impl<'a> CudaBackend<'a> {
         &self.gpu_buffer
     }
 
+    /// Base address and geometry of the HBM slab for external compute.
+    pub fn device_slab_info(&self) -> (r: (usize, usize, u32, FrameId))
+        requires
+            self.gpu_buffer_spec().well_formed(),
+        ensures
+            r.1 == self.gpu_buffer_spec().slot_len(),
+            r.2 == self.gpu_num_frames_spec(),
+            r.3 == self.gpu_first_frame_spec(),
+    {
+        (
+            self.gpu_buffer.base_dev_ptr(),
+            self.gpu_buffer.slot_len_val(),
+            self.gpu_num_frames,
+            self.gpu_first_frame,
+        )
+    }
+
     pub fn gpu_tier_id(&self) -> (t: TierId)
         ensures
             t == self.gpu_tier_spec(),

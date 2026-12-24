@@ -499,6 +499,34 @@ pub(super) fn raw_memcpy_async(stream: &CudaStream, dst: &CudaSlice, src: &CudaS
     )
 }
 
+/// Observe an exclusively owned device range after the caller has synchronized
+/// its writes. The bytes exist only in the proof. There is no device readback.
+#[inline]
+#[verifier::external_body]
+pub(super) fn raw_observe_device_write(dst: &CudaSlice) -> (result: (
+    Tracked<CompletedAccess>,
+    Ghost<Seq<u8>>,
+))
+    requires
+        dst.well_formed(),
+        dst.slot_ref().loc.space.is_gpu(),
+    ensures
+        result.0@.access() == write_access(dst.slot_ref()),
+        result.0@.effect() == splice_bytes(dst.slot_ref(), result.1@),
+        result.1@.len() == dst.slot_ref().sub_len,
+{
+    let ghost bytes: Seq<u8> = arbitrary();
+    (
+        unsafe {
+            CompletedAccess::from_completed_access(
+                Ghost(write_access(dst.slot_ref())),
+                Ghost(splice_bytes(dst.slot_ref(), bytes)),
+            )
+        },
+        Ghost(bytes),
+    )
+}
+
 /// Synchronous reclamation of the base allocation on success.
 #[verifier::external_body]
 pub(super) fn raw_free_device(buf: &CudaBuffer) -> (r: Result<Tracked<CompletedAccess>, CudaError>)

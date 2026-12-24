@@ -1,4 +1,4 @@
-//! Type-2 memory-window operations for one-sided host writes.
+//! Type-2 memory-window operations for one-sided host and GPUDirect RDMA writes.
 use super::protocol::{
     decode_write_grant_meta, decode_write_release_payload, encode_control_payload,
     encode_write_grant_meta, encode_write_release_payload, ControlPayload, VeriCacheAttachment,
@@ -85,7 +85,7 @@ pub(crate) fn wait_write_cqe(
     Err(rdma_error(rdma::RdmaError(110)))
 }
 
-/// Bind an unbound window over a single host frame and wait for its bind CQE.
+/// Bind an unbound window over a single registered frame and wait for its bind CQE.
 /// A failed CQE returns the window to Unbound. On a poll error it stays Binding.
 pub fn bind_write_window(
     qp: &rdma::QueuePair,
@@ -103,7 +103,6 @@ pub fn bind_write_window(
         old(window).node() == qp.source().node(),
         old(window).pd_id() == qp.pd_id(),
         slice.well_formed(),
-        slice.registration().gpu_device_spec() is None,
         slice.slot_ref().is_full(),
         slice.slot_ref().sub_len > 0,
         slice.registration().access().mw_bind,
@@ -257,7 +256,6 @@ pub fn grant_write_to_peer<T: ByteTransport>(
         qp.can_post(*old(cq), 0),
         old(cq).in_flight().is_empty(),
         slab.well_formed(old(core), qp.pd_id()),
-        slab.mr_spec().gpu_device_spec() is None,
         slab.mr_spec().access().local_write,
         old(window).state() == rdma::WindowState::Unbound,
         old(window).node() == old(core).node(),
@@ -399,6 +397,7 @@ pub fn grant_write_to_peer<T: ByteTransport>(
 pub fn complete_write_release(
     core: &mut CacheCore,
     grant: &ActiveWriteGrant,
+    slab: &RegisteredSlab,
     qp: &rdma::QueuePair,
     cq: &mut rdma::CompletionQueue,
     window: &mut rdma::MemoryWindow,
@@ -409,6 +408,9 @@ pub fn complete_write_release(
         old(core).well_formed(),
         old(core).all_versions_bound(),
         grant.valid(old(core)),
+        slab.well_formed(old(core), qp.pd_id()),
+        slab.tier_spec() == grant.write_handle.tier,
+        slab.owns(grant.write_handle.frame),
         !grant.quarantined,
         instance.id() == old(core).instance_id(),
         qp.can_post(*old(cq), 0),
@@ -448,7 +450,82 @@ pub fn complete_write_release(
         final(core).all_versions_bound(),
         final(cq).same_queue(*old(cq)),
         final(cq).well_formed(),
-        r.is_err() ==> *final(core) == *old(core),
+        r.is_err() ==> *final(core) == *old(core) || (
+            final(window).state() == rdma::WindowState::Unbound
+                && final(core).frames_spec().meta(grant.write_handle.frame).state == crate::frame::STATE_EMPTY
+        ),
+        r.is_ok() ==> final(window).state() == rdma::WindowState::Unbound
+            && final(cq).in_flight().is_empty(),
+        r == Ok(true) ==> final(core).catalog_spec().slot(
+            grant.key,
+            grant.write_handle.tier.index() as int,
+        ) == Some(grant.write_handle.frame),
+        r == Ok(false) ==> final(core).frames_spec().meta(grant.write_handle.frame).state
+            == crate::frame::STATE_EMPTY,
+{
+    complete_write_release_with_slab(core, grant, Some(slab), qp, cq, window, release, Tracked(instance))
+}
+
+#[verifier::rlimit(200)]
+pub(crate) fn complete_write_release_with_slab(
+    core: &mut CacheCore,
+    grant: &ActiveWriteGrant,
+    slab: Option<&RegisteredSlab>,
+    qp: &rdma::QueuePair,
+    cq: &mut rdma::CompletionQueue,
+    window: &mut rdma::MemoryWindow,
+    release: Received<VeriCacheAttachment>,
+    Tracked(instance): Tracked<&TransferInstance>,
+) -> (r: Result<bool, CoreError>)
+    requires
+        old(core).well_formed(),
+        old(core).all_versions_bound(),
+        grant.valid(old(core)),
+        slab matches Some(s) ==> s.well_formed(old(core), s.mr_spec().pd_id())
+            && s.tier == grant.write_handle.tier && s.owns(grant.write_handle.frame),
+        !grant.quarantined,
+        instance.id() == old(core).instance_id(),
+        qp.can_post(*old(cq), 0),
+        old(cq).in_flight().is_empty(),
+        qp.source().id() == instance.id(),
+        qp.source().node() == old(core).node(),
+        old(window).consistent(),
+        old(window).state() is Bound,
+        old(window).state()->Bound_access == rdma::RemoteAccess::ReadWrite,
+        old(window).state()->Bound_share is None,
+        old(window).state()->Bound_qp_id == qp.id(),
+        old(window).state()->Bound_slot == grant.write_handle.slot@,
+        old(window).pd_id() == qp.pd_id(),
+        old(window).node() == qp.source().node(),
+        release.learned(instance.id(), old(core).node()),
+        release.kind@ == Some(GrantKind::OwnedSlot { slot: grant.write_handle.slot@ }),
+        release.slot@ matches Some(tok) && slot_matches(
+            tok,
+            instance.id(),
+            grant.write_handle.slot@,
+            release.statement@.closure(),
+        ),
+        release.attachment@.valid(
+            instance.id(),
+            qp.peer(),
+            4,
+            release.tag,
+            release.user_bytes@,
+            release.kind@,
+            None,
+            attachment_frontier(release.share@, release.slot@),
+            release.statement@,
+        ),
+    ensures
+        backend_state_preserved(old(core), final(core), write_footprint(Some(grant.write_handle.frame))),
+        final(core).well_formed(),
+        final(core).all_versions_bound(),
+        final(cq).same_queue(*old(cq)),
+        final(cq).well_formed(),
+        r.is_err() ==> *final(core) == *old(core) || (
+            final(window).state() == rdma::WindowState::Unbound
+                && final(core).frames_spec().meta(grant.write_handle.frame).state == crate::frame::STATE_EMPTY
+        ),
         r.is_ok() ==> final(window).state() == rdma::WindowState::Unbound
             && final(cq).in_flight().is_empty(),
         r == Ok(true) ==> final(core).catalog_spec().slot(
@@ -475,7 +552,17 @@ pub fn complete_write_release(
             return Err(CoreError::InvalidArgument);
         }
     }
+    let target_is_gpu = window.target_is_gpu();
     invalidate_write_window(qp, cq, window, 0, Tracked(instance))?;
+    let visibility = if meta.committed {
+        match slab {
+            Some(s) if s.mr.gpu_device().is_some() => s.mr.flush_gdr_writes().map_err(rdma_error),
+            _ if target_is_gpu => Err(CoreError::UnsupportedTier),
+            _ => Ok(()),
+        }
+    } else {
+        Ok(())
+    };
     let tracked tok = release.slot.get().tracked_unwrap();
     let tracked statement = release.statement.get();
     let tracked attachment = release.attachment.get();
@@ -507,7 +594,7 @@ pub fn complete_write_release(
         key: grant.write_handle.key,
         slot: grant.write_handle.slot,
     };
-    if meta.committed {
+    if meta.committed && visibility.is_ok() {
         let tracked evidence = commit.tracked_unwrap();
         // Keep the pre-publication facts available through the kernel publication
         // interface, which describes the incoming statement rather than all
@@ -534,6 +621,7 @@ pub fn complete_write_release(
         }
         core.merge_peer_statement(Tracked(submitted), Tracked(knows), Tracked(succeeded), Tracked(instance));
         core.record_revoked_map(Tracked(revoked));
+        return Ok(true);
     } else {
         let ghost closure = statement.closure();
         core.merge_peer_statement(
@@ -556,7 +644,10 @@ pub fn complete_write_release(
         }
         core.abort_write(handle, Tracked(tok));
     }
-    Ok(meta.committed)
+    match visibility {
+        Ok(()) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Return a grant's owned token to Decode. A committed return includes a
@@ -750,9 +841,9 @@ fn recover_write_qp<T: ByteTransport>(
     rdma::reconnect_rc(qp, psn, peer).map_err(rdma_error)
 }
 
-/// Push a published host frame into a pre-received write grant.
+/// Push a published registered frame into a pre-received write grant.
 #[verifier::rlimit(120)]
-pub fn push_host_frame_to_peer<T: ByteTransport>(
+pub fn push_frame_to_peer<T: ByteTransport>(
     core: &mut CacheCore,
     channel: &mut Channel<T, VeriCacheAttachment>,
     qp: &mut rdma::QueuePair,
@@ -784,7 +875,6 @@ pub fn push_host_frame_to_peer<T: ByteTransport>(
         old(cq).in_flight().is_empty(),
         reconnect_psn matches Some(psn) ==> psn <= 0xffffff,
         slab.well_formed(old(core), old(qp).pd_id()),
-        slab.mr_spec().gpu_device_spec() is None,
         slab.owns(frame),
         grant.learned(instance.id(), old(core).node()),
         grant.capability matches Some(cap) && cap.well_formed() && cap.access()
@@ -1144,6 +1234,9 @@ pub fn push_host_frame_to_peer<T: ByteTransport>(
     }
 }
 
+/// Compatibility name for pushing a registered source frame.
+pub use push_frame_to_peer as push_host_frame_to_peer;
+
 /// Give the writer a bounded opportunity to return the grant. Interleaved
 /// frames remain available for the peer dispatcher.
 #[verifier::rlimit(100)]
@@ -1197,6 +1290,63 @@ pub fn try_revoke_write_grant_cooperatively<T: ByteTransport>(
         committed || final(core).frames_spec().meta(grant.write_handle.frame).state
             == crate::frame::STATE_EMPTY),
 {
+    try_revoke_write_grant_cooperatively_with_slab(core, channel, grant, None, qp, cq, window, pending, spin_budget, Tracked(instance))
+}
+
+#[verifier::rlimit(100)]
+pub(crate) fn try_revoke_write_grant_cooperatively_with_slab<T: ByteTransport>(
+    core: &mut CacheCore,
+    channel: &mut Channel<T, VeriCacheAttachment>,
+    grant: &ActiveWriteGrant,
+    slab: Option<&RegisteredSlab>,
+    qp: &rdma::QueuePair,
+    cq: &mut rdma::CompletionQueue,
+    window: &mut rdma::MemoryWindow,
+    pending: &mut Vec<ReceivedFrame<VeriCacheAttachment>>,
+    spin_budget: u32,
+    Tracked(instance): Tracked<&TransferInstance>,
+) -> (r: Result<Option<bool>, CoreError>)
+    requires
+        old(core).well_formed(),
+        old(core).all_versions_bound(),
+        grant.valid(old(core)),
+        slab matches Some(s) ==> s.well_formed(old(core), s.mr_spec().pd_id())
+            && s.tier == grant.write_handle.tier && s.owns(grant.write_handle.frame),
+        !grant.quarantined,
+        instance.id() == old(core).instance_id(),
+        old(channel).id() == instance.id(),
+        old(channel).local() == old(core).node(),
+        old(channel).peer() == qp.peer(),
+        old(channel).sent().contains_key(grant.grant_tag),
+        old(channel).sent()[grant.grant_tag] == (GrantKind::OwnedSlot {
+            slot: grant.write_handle.slot@,
+        }),
+        qp.can_post(*old(cq), 0),
+        old(cq).well_formed(),
+        old(cq).in_flight().is_empty(),
+        qp.source().id() == instance.id(),
+        qp.source().node() == old(core).node(),
+        old(window).consistent(),
+        old(window).state() is Bound,
+        old(window).state()->Bound_access == rdma::RemoteAccess::ReadWrite,
+        old(window).state()->Bound_share is None,
+        old(window).state()->Bound_qp_id == qp.id(),
+        old(window).state()->Bound_slot == grant.write_handle.slot@,
+        old(window).pd_id() == qp.pd_id(),
+        old(window).node() == qp.source().node(),
+    ensures
+        backend_state_preserved(old(core), final(core), write_footprint(Some(grant.write_handle.frame))),
+        final(core).well_formed(),
+        final(core).all_versions_bound(),
+        final(channel).same_session(*old(channel)),
+        final(cq).same_queue(*old(cq)),
+        final(cq).well_formed(),
+        r == Ok(None) ==> *final(core) == *old(core) && *final(cq) == *old(cq) && *final(window)
+            == *old(window),
+        r matches Ok(Some(committed)) ==> final(window).state() == rdma::WindowState::Unbound && (
+        committed || final(core).frames_spec().meta(grant.write_handle.frame).state
+            == crate::frame::STATE_EMPTY),
+{
     proof { lemma_backend_state_refl(old(core), write_footprint(Some(grant.write_handle.frame))); }
     if send_push_control(
         core,
@@ -1214,6 +1364,8 @@ pub fn try_revoke_write_grant_cooperatively<T: ByteTransport>(
             core.well_formed(),
             core.all_versions_bound(),
             grant.valid(core),
+            slab matches Some(s) ==> s.well_formed(core, s.mr_spec().pd_id())
+                && s.tier == grant.write_handle.tier && s.owns(grant.write_handle.frame),
             !grant.quarantined,
             *cq == *old(cq),
             cq.well_formed(),
@@ -1274,9 +1426,10 @@ pub fn try_revoke_write_grant_cooperatively<T: ByteTransport>(
                             release.statement@,
                         ));
                     }
-                    return match complete_write_release(
+                    return match complete_write_release_with_slab(
                         core,
                         grant,
+                        slab,
                         qp,
                         cq,
                         window,
@@ -1471,13 +1624,83 @@ pub fn revoke_write_grant_cooperative_first<'a, T: ByteTransport>(
         r matches Ok(WriteRevocation::Quarantined) ==> final(grant).quarantined && *final(core)
             == *old(core) && final(qp).ready(),
 {
+    revoke_write_grant_cooperative_first_with_slab(core, channel, grant, None, window, qp, cq, pending, spin_budget, pd, psn, peer, Tracked(window_name), Tracked(instance))
+}
+
+#[verifier::rlimit(100)]
+pub(crate) fn revoke_write_grant_cooperative_first_with_slab<'a, T: ByteTransport>(
+    core: &mut CacheCore,
+    channel: &mut Channel<T, VeriCacheAttachment>,
+    grant: &mut ActiveWriteGrant,
+    slab: Option<&RegisteredSlab>,
+    window: &mut Option<rdma::MemoryWindow<'a>>,
+    qp: &mut rdma::QueuePair<'a>,
+    cq: &mut rdma::CompletionQueue<'a>,
+    pending: &mut Vec<ReceivedFrame<VeriCacheAttachment>>,
+    spin_budget: u32,
+    pd: &'a rdma::ProtectionDomain<'a>,
+    psn: u32,
+    peer: rdma::QueuePairEndpoint,
+    Tracked(window_name): Tracked<EventSourceToken>,
+    Tracked(instance): Tracked<&TransferInstance>,
+) -> (r: Result<WriteRevocation, CoreError>)
+    requires
+        old(core).well_formed(),
+        old(core).all_versions_bound(),
+        old(grant).valid(old(core)),
+        slab matches Some(s) ==> s.well_formed(old(core), s.mr_spec().pd_id())
+            && s.tier == old(grant).write_handle.tier && s.owns(old(grant).write_handle.frame),
+        !old(grant).quarantined,
+        instance.id() == old(core).instance_id(),
+        old(channel).id() == instance.id(),
+        old(channel).local() == old(core).node(),
+        old(channel).peer() == old(qp).peer(),
+        old(channel).sent().contains_key(old(grant).grant_tag),
+        old(channel).sent()[old(grant).grant_tag] == (GrantKind::OwnedSlot {
+            slot: old(grant).write_handle.slot@,
+        }),
+        old(qp).can_post(*old(cq), 0),
+        old(cq).well_formed(),
+        old(qp).source().well_formed(),
+        old(qp).source().source().is_rdma_qp(),
+        old(cq).in_flight().is_empty(),
+        old(qp).source().id() == instance.id(),
+        old(qp).source().node() == old(core).node(),
+        old(qp).source().node() != old(qp).peer(),
+        psn <= 0xffffff,
+        peer.node() == old(qp).peer(),
+        pd.id() == old(qp).pd_id(),
+        pd.node() == old(qp).source().node(),
+        window_name.source().is_rdma_qp(),
+        window_name.well_formed(),
+        window_name.node() == pd.node(),
+        *old(window) matches Some(w) && w.consistent() && w.state() is Bound
+            && w.state()->Bound_access == rdma::RemoteAccess::ReadWrite
+            && w.state()->Bound_share is None && w.state()->Bound_qp_id == old(qp).id()
+            && w.state()->Bound_slot == old(grant).write_handle.slot@ && w.node() == old(
+            qp,
+        ).source().node() && w.pd_id() == old(qp).pd_id(),
+    ensures
+        backend_state_preserved(old(core), final(core), write_footprint(Some(old(grant).write_handle.frame))),
+        final(core).well_formed(),
+        final(core).all_versions_bound(),
+        final(channel).same_session(*old(channel)),
+        final(cq).well_formed(),
+        final(cq).same_queue(*old(cq)),
+        r matches Ok(WriteRevocation::Released { committed }) ==> *final(qp) == *old(qp) && (
+        committed || final(core).frames_spec().meta(old(grant).write_handle.frame).state
+            == crate::frame::STATE_EMPTY),
+        r matches Ok(WriteRevocation::Quarantined) ==> final(grant).quarantined && *final(core)
+            == *old(core) && final(qp).ready(),
+{
     let Some(bound) = window.as_mut() else {
         return Err(CoreError::InvalidArgument);
     };
-    if let Some(committed) = try_revoke_write_grant_cooperatively(
+    if let Some(committed) = try_revoke_write_grant_cooperatively_with_slab(
         core,
         channel,
         grant,
+        slab,
         qp,
         cq,
         bound,
@@ -1530,7 +1753,6 @@ pub fn write_and_flush(
         ),
         old(ledger).valid(instance.id(), old(qp).source().node()),
         complete_receipts(*old(ledger)),
-        source.registration().gpu_device_spec() is None,
         destination.share() is None,
         scratch.well_formed(),
         scratch.registration().gpu_device_spec() is None,

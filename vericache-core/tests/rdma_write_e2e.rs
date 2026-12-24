@@ -279,6 +279,7 @@ fn finish_release(
     channel: &mut Channel<TcpTransport, VeriCacheAttachment>,
     core: &mut CacheCore,
     grant: &vericache_core::backends::rdma::push::ActiveWriteGrant,
+    slab: &RegisteredSlab,
     qp: &QueuePair,
     cq: &mut CompletionQueue,
     window: &mut MemoryWindow,
@@ -287,7 +288,7 @@ fn finish_release(
     let ReceivedFrame::WriteRelease(release) = channel.recv_any(Tracked(instance)).unwrap() else {
         panic!("expected WRITE_RELEASE");
     };
-    complete_write_release(core, grant, qp, cq, window, release, Tracked(instance)).unwrap()
+    complete_write_release(core, grant, slab, qp, cq, window, release, Tracked(instance)).unwrap()
 }
 
 fn run_peer(node: u64, device: &DeviceContext, transport: TcpTransport, scenario: Scenario) {
@@ -561,6 +562,7 @@ fn run_peer(node: u64, device: &DeviceContext, transport: TcpTransport, scenario
         &mut channel,
         &mut core,
         &grant,
+        &slab,
         &qp,
         &mut cq,
         window.as_mut().unwrap(),

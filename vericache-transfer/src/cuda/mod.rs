@@ -220,6 +220,60 @@ impl<'a> CudaSlice<'a> {
     }
 }
 
+/// Record a completed external write to an exclusively owned device slice.
+/// The caller must synchronize the external CUDA writes to `dst` before recording them.
+#[inline]
+pub fn record_external_device_write(
+    _ctx: &mut HostContext,
+    Tracked(instance): Tracked<&TransferInstance>,
+    dst: &CudaSlice,
+    Tracked(dst_tok): Tracked<&mut SlotToken>,
+    Tracked(infos): Tracked<&SubmittedMap>,
+    Tracked(knows): Tracked<&Knows>,
+    Ghost(cited): Ghost<ISet<TransferEvent>>,
+) -> (result: (Tracked<Completion>, Ghost<Seq<u8>>))
+    requires
+        old(_ctx).ready(instance.id(), dst.slot_ref().loc.node),
+        dst.well_formed(),
+        dst.slot_ref().loc.space.is_gpu(),
+        dst.instance_id() == instance.id(),
+        slot_is_owned(*old(dst_tok), instance.id(), dst.slot_ref().loc),
+        infos.instance_id() == instance.id(),
+        knows.instance_id() == instance.id(),
+        cited.subset_of(infos.dom()),
+        knowledge_of(dst.slot_ref().loc.node, cited).subset_of(knows.set()),
+        write_admitted(slot_frontier(*old(dst_tok)), closure_from(infos.map(), cited)),
+    ensures
+        final(_ctx).stepped(*old(_ctx)),
+        slot_owned(
+            *final(dst_tok),
+            instance.id(),
+            dst.slot_ref().loc,
+            Frontier { last_writer: Some(old(_ctx).source@.next_event()), readers: ISet::empty() },
+        ),
+        result.1@.len() == dst.slot_ref().sub_len,
+        result.0@.records(
+            instance.id(),
+            old(_ctx).source@.next_event(),
+            write_access(dst.slot_ref()),
+            splice_bytes(dst.slot_ref(), result.1@),
+            closure_from(infos.map(), cited),
+            IMap::empty(),
+        ),
+{
+    let (Tracked(completed), bytes) = ffi::raw_observe_device_write(dst);
+    let tracked result = finish_owned(
+        _ctx.source.borrow_mut(),
+        instance,
+        completed,
+        dst_tok,
+        infos,
+        knows,
+        cited,
+    );
+    (Tracked(result), bytes)
+}
+
 impl CudaBuffer {
     pub closed spec fn node(&self) -> NodeId {
         self.memory.node@
@@ -284,6 +338,18 @@ impl CudaBuffer {
         match self.memory.kind {
             CudaPointerKind::Device(d) => d,
             CudaPointerKind::PinnedHost => 0,
+        }
+    }
+
+    /// Read-only address of the first slot, or zero for an empty slab.
+    pub fn base_dev_ptr(&self) -> (addr: usize)
+        requires
+            self.well_formed(),
+    {
+        if self.memory.num_slots == 0 {
+            0
+        } else {
+            self.memory.allocation.raw_parts().0.addr()
         }
     }
 

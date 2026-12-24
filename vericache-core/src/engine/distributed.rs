@@ -14,7 +14,7 @@ use super::{is_caller_device_timeline, GpuLease, HostLease, NvmeStorage};
 #[cfg(verus_only)]
 use crate::backends::{backend_state_preserved, device::device_puts_untouched};
 #[cfg(verus_only)]
-use crate::backends::host::lemma_core_transition_preserves_host;
+use crate::backends::host::{lemma_certify_host_write, lemma_core_transition_preserves_host};
 use crate::backends::host::HostBackend;
 #[cfg(all(feature = "nvme", verus_only))]
 use crate::backends::nvme::NvmeBackend;
@@ -26,7 +26,7 @@ use crate::backends::rdma::peer::{
 };
 use crate::backends::rdma::protocol::{ControlPayload, ReadGrantMeta, ReadReleaseMeta, VeriCacheAttachment};
 use crate::backends::rdma::push::{self, ActiveWriteGrant, WriteRevocation};
-use crate::backends::rdma::RegisteredSlab;
+use crate::backends::rdma::{RdmaBackend, RegisteredSlab};
 use crate::backends::rdma::pull::PullTarget;
 use crate::backends::rdma::rdma_error;
 #[cfg(verus_only)]
@@ -38,6 +38,8 @@ use crate::backends::rdma::{
     peer_step_with_pins,
 };
 use crate::backends::{DeviceAttachment, DeviceBackend, DeviceSlice, DeviceStream};
+#[cfg(not(verus_only))]
+use crate::frame::STATE_PUBLISHED;
 #[cfg(verus_only)]
 use crate::frame::*;
 use crate::kernel::*;
@@ -50,7 +52,7 @@ use crate::timeline::BITMAP_CAPACITY;
 #[cfg(verus_only)]
 use foundation::tracked::{knowledge_of, Frontier};
 use transfer::context::*;
-use transfer::domain::TransferEvent;
+use transfer::domain::{SlotRef, TransferEvent};
 #[cfg(verus_only)]
 use transfer::domain::{EventSource, NodeId};
 #[cfg(all(feature = "nvme", verus_only))]
@@ -71,6 +73,13 @@ pub use super::CudaAttachment;
 pub use super::DistributedEngine;
 
 verus! {
+
+/// Local slab used as the source or destination of a one-sided write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteTarget {
+    Host,
+    GpuGdr,
+}
 
 /// Exclusive reservation for a direct write into an initializing Host DRAM frame.
 #[must_use = "commit or abort the reservation on its issuing engine after draining all writes"]
@@ -154,6 +163,90 @@ impl HostWriteReservation {
         &&& write_admitted(slot_frontier(self.token@), c.citations())
         &&& self.host_addr == engine.host.buffer.address() + (f.0 - engine.host.first_frame.0)
             * engine.host.buffer.slot_len()
+        &&& self.frame_size == c.frames_spec().tier_frame_size(self.handle.tier)
+    }
+}
+
+/// Exclusive reservation for a direct write into an initializing GPU HBM frame.
+#[must_use = "commit or abort the reservation on its issuing engine after draining all writes"]
+pub struct DeviceWriteReservation {
+    pub(crate) core_id: Option<u64>,
+    pub(crate) handle: WriteHandle,
+    pub(crate) token: Tracked<SlotToken>,
+    #[cfg_attr(not(verus_only), allow(dead_code))]
+    pub(crate) version_name: Tracked<VersionUnused>,
+    pub(crate) device_addr: usize,
+    pub(crate) frame_size: usize,
+}
+
+impl DeviceWriteReservation {
+    pub closed spec fn handle_spec(&self) -> WriteHandle {
+        self.handle
+    }
+
+    pub closed spec fn device_addr_spec(&self) -> usize {
+        self.device_addr
+    }
+
+    pub closed spec fn frame_size_spec(&self) -> usize {
+        self.frame_size
+    }
+
+    #[inline]
+    pub fn frame(&self) -> (r: FrameId)
+        ensures
+            r == self.handle_spec().frame,
+    {
+        self.handle.frame
+    }
+
+    /// Device address of the reserved frame, valid until commit or abort.
+    #[inline]
+    pub fn device_addr(&self) -> (r: usize)
+        ensures
+            r == self.device_addr_spec(),
+    {
+        self.device_addr
+    }
+
+    #[inline]
+    pub fn frame_size(&self) -> (r: usize)
+        ensures
+            r == self.frame_size_spec(),
+    {
+        self.frame_size
+    }
+
+    pub closed spec fn issued_by<'a, T: ByteTransport, D: DeviceBackend<'a>>(
+        &self,
+        engine: &DistributedEngine<'a, T, D>,
+    ) -> bool {
+        self.core_id == engine.core.runtime_id()
+    }
+
+    pub closed spec fn valid_for<'a, T: ByteTransport, D: DeviceBackend<'a>>(
+        &self,
+        engine: &DistributedEngine<'a, T, D>,
+    ) -> bool {
+        let c = engine.core;
+        let f = self.handle.frame;
+        let v = self.handle.version;
+        &&& self.issued_by(engine)
+        &&& engine.device.spec_ref() matches Some(d)
+            && d.owns_device(f) && d.device_tier_spec() == self.handle.tier
+        &&& f.0 < c.frames_spec().metas_spec().len()
+        &&& c.frames_spec().meta(f).state == STATE_INITIALIZING
+        &&& !c.frames_spec().meta(f).queued()
+        &&& c.frames_spec().frame(f).token is None
+        &&& c.frames_spec().frame(f).slot == self.handle.slot@
+        &&& c.frames_spec().frame(f).tier == self.handle.tier
+        &&& c.frames_spec().frame(f).bound_key == Some(self.handle.key)
+        &&& c.frames_spec().frame(f).bound_version == Some(v)
+        &&& v.origin_node == c.node_id_spec() && v.seq < c.next_version_seq_spec()
+        &&& self.version_name@.instance_id() == cluster_version_instance_id()
+        &&& self.version_name@.element() == (v.origin_node as NodeId, v.seq)
+        &&& slot_is_owned(self.token@, c.instance_id(), self.handle.slot@.loc)
+        &&& write_admitted(slot_frontier(self.token@), c.citations())
         &&& self.frame_size == c.frames_spec().tier_frame_size(self.handle.tier)
     }
 }
@@ -1441,6 +1534,567 @@ impl<'a, T: ByteTransport, D: DeviceBackend<'a>> DistributedEngine<'a, T, D> {
                 reveal(FrameTable::same_directory);
             }
         }
+    }
+
+    /// Return the HBM base pointer, frame size, frame count, and first frame ID.
+    pub fn device_slab_info(&self) -> (r: Option<(usize, usize, u32, FrameId)>)
+        requires
+            self.well_formed(),
+        ensures
+            r matches Some((_, size, count, first)) ==> self.device_spec().spec_ref() matches Some(d)
+                && size == d.buffer_spec().reg_slot_len() && count == d.device_num_frames_spec()
+                && first == d.device_first_frame_spec(),
+    {
+        let Some(device) = self.device.as_ref() else {
+            return None;
+        };
+        proof { device.lemma_device_layout(&self.core); }
+        device.device_slab_info()
+    }
+
+    /// Reserve a ready GPU HBM frame for an external full-frame write.
+    /// The address is valid until this reservation is committed or aborted.
+    pub fn begin_device_write(&mut self, key: ObjectKey) -> (r: Result<
+        DeviceWriteReservation,
+        CoreError,
+    >)
+        requires
+            old(self).well_formed(),
+        ensures
+            final(self).well_formed(),
+            final(self).host_spec() == old(self).host_spec(),
+            final(self).core_spec().spec_spec() == old(self).core_spec().spec_spec(),
+            final(self).core_spec().frames_spec().preserves_initializing(
+                &old(self).core_spec().frames_spec(),
+                None,
+            ),
+            r matches Ok(res) ==> res.valid_for(final(self)) && res.handle_spec().key == key,
+            r is Err ==> *final(self) == *old(self),
+    {
+        hide(CacheCore::well_formed);
+        proof {
+            lemma_core_wf_facts(&self.core);
+        }
+        let Some(device) = self.device.as_ref() else {
+            return Err(CoreError::UnsupportedTier);
+        };
+        proof { device.lemma_device_layout(&self.core); }
+        if device.device_slab_info().is_none() {
+            return Err(CoreError::UnsupportedTier);
+        }
+        if self.core.timelines().next_sequences()[self.host.timeline as usize] > MAX_TICKET_SEQ {
+            return Err(CoreError::SequenceExhausted);
+        }
+        let ghost before = self.core;
+        let (handle, token) = self.core.begin_write(device.device_tier_id(), key)?;
+        let tracked version_name;
+        proof {
+            // Take the binding authority now so later writes may commit in either order.
+            reveal(CacheCore::well_formed);
+            version_name = self.core.reserve_version_name(handle.version);
+        }
+        proof {
+            lemma_core_wf_facts(&self.core);
+            lemma_core_transition_no_event(&before, &self.core, None, None);
+            Self::lemma_preserve_siblings(
+                &before,
+                &self.core,
+                CoreFootprint::preserve_all(None, None),
+                self.host,
+                &self.host_ctx,
+                &self.device,
+                &self.nvme,
+                self.peers@,
+            );
+            device.lemma_device_layout(&self.core);
+            lemma_slab_owns_tier_frame(
+                &self.core,
+                device.device_tier_spec(),
+                device.device_first_frame_spec(),
+                device.device_num_frames_spec(),
+                device.buffer_spec().reg_space(),
+                handle.frame,
+            );
+            device.lemma_frame_ownership(handle.frame);
+            assert(self.core.all_versions_bound()) by {
+                reveal(FrameTable::same_directory);
+            }
+        }
+        let slice = device.device_frame_slice(handle.frame).unwrap();
+        Ok(
+            DeviceWriteReservation {
+                core_id: self.core.runtime_id(),
+                handle,
+                token,
+                version_name: Tracked(version_name),
+                device_addr: slice.device_addr(),
+                frame_size: slice.len(),
+            },
+        )
+    }
+
+    /// Publish the reserved HBM frame under its final key and bind the new version.
+    /// Fill the entire frame and synchronize external CUDA writes before committing.
+    pub fn commit_device_write(
+        &mut self,
+        Tracked(instance): Tracked<&TransferInstance>,
+        mut reservation: DeviceWriteReservation,
+        final_key: ObjectKey,
+    ) -> (r: Result<(VersionId, FrameId), CoreError>)
+        requires
+            old(self).well_formed(),
+            instance.id() == old(self).core_spec().instance_id(),
+            reservation.issued_by(old(self)) ==> reservation.valid_for(old(self)),
+        ensures
+            final(self).well_formed(),
+            final(self).host_spec() == old(self).host_spec(),
+            final(self).core_spec().frames_spec().preserves_initializing(
+                &old(self).core_spec().frames_spec(),
+                Some(reservation.handle_spec().frame),
+            ),
+            r matches Ok((version, frame)) ==> {
+                let cert = final(self).core_spec().frames_spec().frame(frame).cert.unwrap();
+                &&& frame == reservation.handle_spec().frame
+                &&& version == reservation.handle_spec().version
+                &&& final(self).core_spec().frames_spec().meta(frame).state == STATE_PUBLISHED
+                &&& final(self).core_spec().frames_spec().frame(frame).cert is Some
+                &&& final(self).core_spec().has_version_binding(version)
+                &&& final(self).core_spec().spec_spec()@.versions == old(
+                    self,
+                ).core_spec().spec_spec()@.versions.insert(version, cert.bytes)
+                &&& final(self).core_spec().spec_spec()@.catalog == old(
+                    self,
+                ).core_spec().spec_spec()@.catalog.insert(final_key, version)
+            },
+            r is Err ==> final(self).core_spec().spec_spec() == old(self).core_spec().spec_spec(),
+    {
+        hide(CacheCore::well_formed);
+        if reservation.core_id != self.core.runtime_id() {
+            return Err(CoreError::InvalidArgument);
+        }
+        proof {
+            lemma_core_wf_facts(&self.core);
+        }
+        if self.core.timelines().next_sequences()[self.host.timeline as usize] > MAX_TICKET_SEQ {
+            self.abort_device_write(reservation);
+            return Err(CoreError::SequenceExhausted);
+        }
+        let ghost before = *self;
+        let device = self.device.as_ref().unwrap();
+        let frame = reservation.handle.frame;
+        let version = reservation.handle.version;
+        proof {
+            Self::lemma_reserved_version_unbound(
+                &before,
+                version,
+                self.core.borrow_version_registry().tracked_borrow(),
+                self.pending_device_bindings.borrow(),
+                reservation.version_name.borrow(),
+            );
+        }
+        let result = Self::write_and_certify_device_slot(
+            device,
+            self.host,
+            &mut self.host_ctx,
+            &mut self.core,
+            Tracked(instance),
+            frame,
+            reservation.handle.slot,
+            Tracked(reservation.token.borrow_mut()),
+        );
+        let Some((ticket, cert)) = result else {
+            self.abort_device_write(reservation);
+            return Err(CoreError::UnsupportedTier);
+        };
+        let ghost before_rebind = self.core;
+        self.core.rebind_initializing_key(&mut reservation.handle, final_key);
+        let ghost after_write = self.core;
+        self.core.finish_write(reservation.handle, reservation.token, ticket, cert);
+        proof {
+            lemma_core_wf_facts(&self.core);
+            assert(self.core.version_registry_spec()@->Some_0.instance.id()
+                == cluster_version_instance_id()) by {
+                reveal(CacheCore::well_formed);
+            }
+            assert(self.core.frames_spec().versions_spec()@.contains_key(version));
+        }
+        let tracked binding = self.core.borrow_version_registry().tracked_borrow().instance.bind(
+            (version.origin_node as NodeId, version.seq),
+            cert@.bytes,
+            reservation.version_name.get(),
+        );
+        self.core.register_version_binding(version, Tracked(binding));
+        proof {
+            reveal(FrameTable::same_directory);
+            let source = before.host_ctx.source@.source();
+            let fp = CoreFootprint::finish_write(self.host.timeline, source, frame, version);
+            lemma_core_wf_facts(&self.core);
+            lemma_core_frames_separated(&before.core);
+            lemma_slab_bound_same_layout(
+                &before.core,
+                &self.core,
+                self.host.tier,
+                self.host.first_frame,
+                self.host.num_frames,
+                self.host.buffer.space(),
+            );
+            assert(core_transition(&before.core, &self.core, fp)) by {
+                broadcast use {
+                    vstd::map::group_map_lemmas,
+                    vstd::imap::group_imap_lemmas,
+                    vstd::iset::group_iset_lemmas,
+                };
+
+                reveal(core_transition);
+                assert(self.core.instance_id() == before.core.instance_id());
+                assert(self.core.frames_spec().same_layout(&before.core.frames_spec()));
+                assert(self.core.frames_spec().preserves_fenced_leases(&before.core.frames_spec()));
+                assert(self.core.frames_spec().preserves_initializing(
+                    &before.core.frames_spec(),
+                    Some(frame),
+                )) by {
+                    reveal(FrameTable::preserves_initializing);
+                    assert forall|f: FrameId|
+                        f.0 < before.core.frames_spec().metas_spec().len() && f != frame
+                            && (#[trigger] before.core.frames_spec().meta(f)).state == STATE_INITIALIZING
+                        implies self.core.frames_spec().frame(f) == before.core.frames_spec().frame(f)
+                            && self.core.frames_spec().meta(f) == before.core.frames_spec().meta(f)
+                            && self.core.frames_spec().ovf(f) == before.core.frames_spec().ovf(f) by {
+                        assert(before_rebind.frames_spec().meta(f) == after_write.frames_spec().meta(f));
+                    }
+                };
+                assert(fenced_shares_preserved(&before.core, &self.core, fp.touched_fenced_shares));
+                assert forall|t: TimelineId|
+                    t < before.core.timelines_spec().count_spec() && !fp.touched_timelines.contains(
+                        t,
+                    ) implies (#[trigger] self.core.timelines_spec().next_seq_spec()[t as int])
+                    == before.core.timelines_spec().next_seq_spec()[t as int]
+                    && self.core.timelines_spec().confirmed_seq_spec()[t as int]
+                    == before.core.timelines_spec().confirmed_seq_spec()[t as int] by {
+                    assert(t != self.host.timeline);
+                    assert(after_write.timelines_spec().next_seq_spec()[t as int]
+                        == before.core.timelines_spec().next_seq_spec()[t as int]);
+                }
+                assert forall|t: TimelineId, s: u64|
+                    t < before.core.timelines_spec().count_spec() && t != self.host.timeline && 1
+                        <= s
+                        < before.core.timelines_spec().next_seq_spec()[t as int] implies #[trigger] self.core.timelines_spec().events_spec()@[(
+                t, s)] == before.core.timelines_spec().events_spec()@[(t, s)] by {
+                    assert(after_write.timelines_spec().next_seq_spec()[t as int]
+                        == before.core.timelines_spec().next_seq_spec()[t as int]);
+                }
+                assert(self.core.frames_spec().versions_spec()@
+                    == before.core.frames_spec().versions_spec()@.insert(version, cert@.bytes));
+                assert(before.core.frames_spec().versions_spec()@.submap_of(
+                    self.core.frames_spec().versions_spec()@,
+                ));
+                assert forall|v: VersionId| #[trigger]
+                    self.core.frames_spec().versions_spec()@.contains_key(v)
+                        && !before.core.frames_spec().versions_spec()@.contains_key(
+                        v,
+                    ) implies fp.versions.allows(&before.core, v) by {
+                    assert(v == version);
+                }
+                assert(revoked_submap(
+                    before.core.ledger_spec()@.revoked,
+                    self.core.ledger_spec()@.revoked,
+                ));
+                assert forall|f: FrameId|
+                    f != frame && f.0
+                        < before.core.frames_spec().metas_spec().len() implies cert@.slot.loc != (
+                #[trigger] before.core.frames_spec().frame(f)).slot.loc by {
+                    if f.0 < frame.0 {
+                        assert(before.core.frames_spec().frame(f).slot.loc
+                            != before.core.frames_spec().frame(frame).slot.loc);
+                    } else {
+                        assert(before.core.frames_spec().frame(frame).slot.loc
+                            != before.core.frames_spec().frame(f).slot.loc);
+                    }
+                }
+                assert forall|e: TransferEvent| #[trigger]
+                    self.core.ledger_spec()@.submitted.dom().contains(e)
+                        && !before.core.ledger_spec()@.submitted.dom().contains(e) implies e.source
+                    == source && forall|f: FrameId|
+                    f != frame && f.0 < before.core.frames_spec().metas_spec().len() && (
+                    #[trigger] before.core.frames_spec().meta(f)).state == STATE_INITIALIZING
+                        ==> !self.core.ledger_spec()@.submitted.map()[e].access.writes.contains(
+                        before.core.frames_spec().frame(f).slot.loc,
+                    ) by {
+                    assert(e == cert@.writer);
+                }
+            }
+            Self::lemma_host_transition_preserves_siblings(&before, &self.core, fp);
+            assert(self.core.all_versions_bound()) by {
+                assert forall|v: VersionId| #[trigger]
+                    self.core.frames_spec().versions_spec()@.contains_key(
+                        v,
+                    ) implies self.core.has_version_binding(v) by {
+                    if v != version {
+                        assert(before.core.frames_spec().versions_spec()@.contains_key(v));
+                    }
+                }
+            }
+        }
+        Ok((version, frame))
+    }
+
+    /// Return an unpublished device frame to the ready queue. The caller must
+    /// drain any outstanding writes to the frame before aborting.
+    pub fn abort_device_write(&mut self, reservation: DeviceWriteReservation)
+        requires
+            old(self).well_formed(),
+            reservation.issued_by(old(self)) ==> reservation.valid_for(old(self)),
+        ensures
+            final(self).well_formed(),
+            final(self).host_spec() == old(self).host_spec(),
+            final(self).core_spec().spec_spec() == old(self).core_spec().spec_spec(),
+            final(self).core_spec().frames_spec().preserves_initializing(
+                &old(self).core_spec().frames_spec(),
+                Some(reservation.handle_spec().frame),
+            ),
+            reservation.issued_by(old(self)) ==> {
+                let meta = final(self).core_spec().frames_spec().meta(
+                    reservation.handle_spec().frame,
+                );
+                &&& meta.state == STATE_EMPTY
+                &&& meta.queued()
+            },
+    {
+        hide(CacheCore::well_formed);
+        if reservation.core_id != self.core.runtime_id() {
+            return;
+        }
+        let ghost before = *self;
+        let ghost fp = CoreFootprint::finish_write(
+            self.host.timeline,
+            before.host_ctx.source@.source(),
+            reservation.handle.frame,
+            reservation.handle.version,
+        );
+        proof {
+            Self::lemma_reserved_version_unbound(
+                &before,
+                reservation.handle.version,
+                self.core.borrow_version_registry().tracked_borrow(),
+                self.pending_device_bindings.borrow(),
+                reservation.version_name.borrow(),
+            );
+        }
+        self.core.abort_write(reservation.handle, reservation.token);
+        proof {
+            lemma_core_wf_facts(&self.core);
+            lemma_slab_bound_same_layout(
+                &before.core,
+                &self.core,
+                self.host.tier,
+                self.host.first_frame,
+                self.host.num_frames,
+                self.host.buffer.space(),
+            );
+            assert(core_transition(&before.core, &self.core, fp)) by {
+                reveal(core_transition);
+                reveal(FrameTable::same_directory);
+            }
+            Self::lemma_host_transition_preserves_siblings(&before, &self.core, fp);
+            assert(self.core.all_versions_bound()) by {
+                reveal(FrameTable::same_directory);
+            }
+        }
+    }
+
+    fn write_and_certify_device_slot(
+        device: &D,
+        host: &HostBackend,
+        ctx: &mut SyncContext,
+        core: &mut CacheCore,
+        Tracked(instance): Tracked<&TransferInstance>,
+        frame: FrameId,
+        Ghost(slot): Ghost<SlotRef>,
+        Tracked(tok): Tracked<&mut SlotToken>,
+    ) -> (r: Option<(Ticket, Ghost<ValueCertificate>)>)
+        requires
+            old(core).well_formed(),
+            host.well_formed(old(core)),
+            old(ctx).ready(old(core).instance_id(), old(core).node()),
+            source_fresh_for_ledger(old(ctx).source@, old(core).ledger_spec()@),
+            old(ctx).source@.source() != host.ctx.source@.source(),
+            instance.id() == old(core).instance_id(),
+            old(core).timelines_spec().next_seq_spec()[host.timeline as int] <= MAX_TICKET_SEQ,
+            device.well_formed(old(core)),
+            device.owns_device(frame),
+            frame.0 < old(core).frames_spec().metas_spec().len(),
+            old(core).frames_spec().meta(frame).state == STATE_INITIALIZING,
+            old(core).frames_spec().frame(frame).slot == slot,
+            slot_is_owned(*old(tok), old(core).instance_id(), slot.loc),
+            write_admitted(slot_frontier(*old(tok)), old(core).citations()),
+        ensures
+            r is None ==> *final(core) == *old(core) && *final(ctx) == *old(ctx)
+                && *final(tok) == *old(tok),
+            r matches Some((ticket, cert)) ==> {
+            &&& final(core).well_formed()
+            &&& host.well_formed(final(core))
+            &&& final(ctx).ready(final(core).instance_id(), final(core).node())
+            &&& final(ctx).source@.source() == old(ctx).source@.source()
+            &&& source_fresh_for_ledger(final(ctx).source@, final(core).ledger_spec()@)
+            &&& final(core).node_id_spec() == old(core).node_id_spec()
+            &&& final(core).tiers_spec() == old(core).tiers_spec()
+            &&& final(core).frames_spec() == old(core).frames_spec()
+            &&& final(core).catalog_spec() == old(core).catalog_spec()
+            &&& final(core).next_version_seq_spec() == old(core).next_version_seq_spec()
+            &&& final(core).version_seq_limit_spec() == old(core).version_seq_limit_spec()
+            &&& final(core).active_leases_spec() == old(core).active_leases_spec()
+            &&& final(core).spec_spec() == old(core).spec_spec()
+            &&& final(core).version_registry_spec() == old(core).version_registry_spec()
+            &&& final(core).timelines_spec().count_spec() == old(core).timelines_spec().count_spec()
+            &&& final(core).timelines_spec().kinds_spec() == old(core).timelines_spec().kinds_spec()
+            &&& forall|t: TimelineId|
+                t < old(core).timelines_spec().count_spec() && t != host.timeline ==> {
+                    &&& (#[trigger] final(core).timelines_spec().next_seq_spec()[t as int]) == old(
+                        core,
+                    ).timelines_spec().next_seq_spec()[t as int]
+                    &&& final(core).timelines_spec().confirmed_seq_spec()[t as int] == old(
+                        core,
+                    ).timelines_spec().confirmed_seq_spec()[t as int]
+                    &&& forall|s: u64|
+                        1 <= s < old(core).timelines_spec().next_seq_spec()[t as int]
+                            ==> #[trigger] final(core).timelines_spec().events_spec()@[(t, s)]
+                            == old(core).timelines_spec().events_spec()@[(t, s)]
+                }
+            &&& old(core).ledger_spec()@.submitted.map().submap_of(
+                final(core).ledger_spec()@.submitted.map(),
+            )
+            &&& old(core).ledger_spec()@.knows.set().subset_of(final(core).ledger_spec()@.knows.set())
+            &&& old(core).ledger_spec()@.succeeded.dom().subset_of(
+                final(core).ledger_spec()@.succeeded.dom(),
+            )
+            &&& final(core).ledger_spec()@.submitted.dom() == old(
+                core,
+            ).ledger_spec()@.submitted.dom().insert(cert@.writer)
+            &&& final(core).ledger_spec()@.revoked == old(core).ledger_spec()@.revoked
+            &&& cert@.writer.source == old(ctx).source@.source()
+            &&& final(core).ledger_spec()@.submitted.map()[cert@.writer].access.writes
+                == ISet::empty().insert(slot.loc)
+            &&& slot_is_owned(*final(tok), final(core).instance_id(), slot.loc)
+            &&& slot_frontier(*final(tok)).readers.is_empty()
+            &&& slot_frontier(*final(tok)).last_writer == Some(cert@.writer)
+            &&& cert@.slot == slot
+            &&& cert@.bytes.len() == slot.slot_len
+            &&& final(core).timelines_spec().issued(ticket.timeline_id(), ticket.sequence())
+            &&& ticket != Ticket::NONE
+            &&& cert@.writer == final(core).timelines_spec().events_spec()@[(
+                ticket.timeline_id(),
+                ticket.sequence(),
+            )]
+            &&& replica_valid(final(core).ledger_spec()@, final(core).node(), cert@)
+            &&& final(core).citations().contains(cert@.writer)
+            },
+    {
+        hide(CacheCore::well_formed);
+        hide(replica_valid);
+        hide(complete_receipts);
+        let ghost before_write = *core;
+        let ghost before_ctx = *ctx;
+        proof { device.lemma_device_layout(core); device.lemma_frame_ownership(frame); }
+        let dst = device.device_frame_slice(frame).unwrap();
+        let ghost writer = ctx.source@.next_event();
+        proof {
+            lemma_core_wf_facts(core);
+            lemma_initializing_frame_slot_valid(core, frame);
+            lemma_slab_frame_slot(
+                core,
+                device.device_tier_spec(),
+                device.device_first_frame_spec(),
+                device.device_num_frames_spec(),
+                device.buffer_spec().reg_space(),
+                frame,
+            );
+            assert(dst.slot_ref() == slot);
+            lemma_citations_closure(core);
+            lemma_fresh_source_event_absent(ctx.source@, core.ledger_spec()@);
+            core.lemma_citations_admit_closure(slot_frontier(*tok), ISet::empty());
+            assert(ISet::empty().union(core.citations()) =~= core.citations());
+        }
+        let Some((Tracked(completion), Ghost(bytes))) = device.record_external_device_write(
+            ctx,
+            Tracked(instance),
+            &dst,
+            Tracked(tok),
+            Tracked(&core.borrow_ledger().submitted),
+            Tracked(&core.borrow_ledger().knows),
+            Ghost(core.citations()),
+        ) else {
+            return None;
+        };
+        proof {
+            lemma_write_disjoint_from_published(
+                core,
+                frame,
+                completion.submitted.value().access.writes,
+            );
+        }
+        let ghost sub_val = completion.submitted.value();
+        let ghost knows_val = completion.knows;
+        let ghost write_preds = sub_val.preds;
+        let ticket = core.issue_ticket(host.timeline, Tracked(completion.submitted)).unwrap();
+        proof {
+            assert(core.timelines_spec().events_spec()@[(host.timeline, ticket.sequence())]
+                == writer);
+            assert(core.timelines_spec().observed(
+                host.timeline,
+                ticket.sequence(),
+                core.node(),
+                completion.knows,
+            ));
+        }
+        core.mark_timeline_complete(host.timeline, ticket.seq(), Tracked(completion.knows));
+        let ghost cert;
+        proof {
+            lemma_observed_event_in_citations(
+                before_write.ledger_spec()@,
+                core.ledger_spec()@,
+                core.node(),
+                writer,
+                sub_val,
+                knows_val,
+                write_preds,
+            );
+            lemma_source_fresh_stepped(
+                before_ctx.source@,
+                ctx.source@,
+                before_write.ledger_spec()@,
+                core.ledger_spec()@,
+                writer,
+            );
+            assert(source_fresh_for_ledger(host.ctx.source@, core.ledger_spec()@)) by {
+                assert forall|e: TransferEvent| #[trigger]
+                    core.ledger_spec()@.submitted.dom().contains(e) && e.source
+                        == host.ctx.source@.source() && e.observer
+                        == host.ctx.source@.node() implies e.seq < host.ctx.source@.next_seq() by {
+                    assert(e != writer);
+                    assert(before_write.ledger_spec()@.submitted.dom().contains(e));
+                }
+            }
+            lemma_slab_bound_same_frames(
+                old(core),
+                core,
+                host.tier,
+                host.first_frame,
+                host.num_frames,
+                host.buffer.space(),
+            );
+            assert(core.ledger_spec()@.submitted.map()[writer].access.writes
+                =~= ISet::empty().insert(slot.loc));
+            cert =
+            lemma_certify_host_write(
+                before_write.ledger_spec()@,
+                core.ledger_spec()@,
+                core.node(),
+                writer,
+                slot,
+                bytes,
+            );
+        }
+        Some((ticket, Ghost(cert)))
     }
 
     proof fn lemma_reserved_version_unbound(
@@ -3277,6 +3931,48 @@ impl<'a, T: ByteTransport, D: DeviceBackend<'a>> DistributedEngine<'a, T, D> {
         }
     }
 
+    fn select_write_slab<'s>(
+        backend: &'s RdmaBackend<'a>,
+        core: &CacheCore,
+        target: WriteTarget,
+    ) -> (r: Option<&'s RegisteredSlab<'a>>)
+        requires
+            backend.well_formed(core),
+        ensures
+            r matches Some(slab) ==> slab.well_formed(core, backend.window_pool_spec().pd()),
+    {
+        proof { backend.lemma_effective_slabs_wf(core); }
+        match target {
+            WriteTarget::Host => backend.effective_host_mr(),
+            WriteTarget::GpuGdr => backend.effective_gpu_mr(),
+        }
+    }
+
+    fn write_release_slab<'s>(
+        backend: &'s RdmaBackend<'a>,
+        core: &CacheCore,
+        tier: TierId,
+        frame: FrameId,
+    ) -> (r: Option<&'s RegisteredSlab<'a>>)
+        requires
+            backend.well_formed(core),
+        ensures
+            r matches Some(slab) ==> slab.well_formed(core, slab.mr_spec().pd_id())
+                && slab.tier == tier && slab.owns(frame),
+    {
+        if let Some(slab) = Self::select_write_slab(backend, core, WriteTarget::Host) {
+            if slab.tier.0 == tier.0 && slab.owns_frame(frame) {
+                return Some(slab);
+            }
+        }
+        if let Some(slab) = Self::select_write_slab(backend, core, WriteTarget::GpuGdr) {
+            if slab.tier.0 == tier.0 && slab.owns_frame(frame) {
+                return Some(slab);
+            }
+        }
+        None
+    }
+
     pub fn grant_write_to_peer(
         &mut self,
         peer_idx: usize,
@@ -3313,6 +4009,71 @@ impl<'a, T: ByteTransport, D: DeviceBackend<'a>> DistributedEngine<'a, T, D> {
             reveal(DistributedEngine::write_channel_matches);
             reveal(DistributedEngine::write_queue_matches);
             reveal(DistributedEngine::write_commit_ready);
+        }
+        let ghost before = self.core;
+        let res = push::grant_write_to_peer(
+            &mut self.core,
+            channel,
+            qp,
+            cq,
+            slab,
+            window,
+            mw_slot,
+            grant_tag,
+            request_id,
+            key,
+            version,
+            Tracked(instance),
+        );
+        proof {
+            reveal(FrameTable::same_directory);
+            assert(self.core.all_versions_bound());
+        }
+        self.restore_after_write_step(Ghost(before), Ghost(None), Tracked(instance));
+        res
+    }
+
+    pub fn grant_write_to_peer_on(
+        &mut self,
+        peer_idx: usize,
+        target: WriteTarget,
+        channel: &mut Channel<T, VeriCacheAttachment>,
+        qp: &rdma::QueuePair,
+        cq: &mut rdma::CompletionQueue,
+        window: &mut rdma::MemoryWindow,
+        mw_slot: u32,
+        grant_tag: u64,
+        request_id: u64,
+        key: ObjectKey,
+        version: VersionId,
+        Tracked(instance): Tracked<&TransferInstance>,
+    ) -> (r: Result<ActiveWriteGrant, CoreError>)
+        requires
+            old(self).well_formed(),
+            old(self).write_channel_matches(peer_idx, old(channel)),
+            old(self).write_queue_matches(peer_idx, qp, old(cq)),
+            old(self).write_commit_ready(None),
+            peer_idx < old(self).peers_spec().len(),
+            qp.pd_id() == old(self).peers_spec()@[peer_idx as int].rdma_spec().qp_spec().pd_id(),
+            instance.id() == old(self).core_spec().instance_id(),
+            !old(channel).sent().contains_key(grant_tag),
+            old(window).state() == rdma::WindowState::Unbound,
+            old(window).node() == old(self).core_spec().node(),
+            old(window).pd_id() == qp.pd_id(),
+        ensures
+            final(self).well_formed(),
+            r matches Ok(g) ==> g.valid(&final(self).core_spec()),
+    {
+        proof {
+            reveal(DistributedEngine::write_channel_matches);
+            reveal(DistributedEngine::write_queue_matches);
+            reveal(DistributedEngine::write_commit_ready);
+        }
+        let Some(slab) = Self::select_write_slab(&self.peers[peer_idx].rdma, &self.core, target) else {
+            return Err(CoreError::UnsupportedTier);
+        };
+        if !slab.mr.access_flags().local_write || !slab.mr.access_flags().mw_bind {
+            return Err(CoreError::UnsupportedTier);
         }
         let ghost before = self.core;
         let res = push::grant_write_to_peer(
@@ -3417,9 +4178,13 @@ impl<'a, T: ByteTransport, D: DeviceBackend<'a>> DistributedEngine<'a, T, D> {
             reveal(DistributedEngine::write_commit_ready);
         }
         let ghost before = self.core;
-        let res = push::complete_write_release(
+        let slab = Self::write_release_slab(
+            &self.peers[peer_idx].rdma, &self.core, grant.write_handle.tier, grant.write_handle.frame,
+        );
+        let res = push::complete_write_release_with_slab(
             &mut self.core,
             grant,
+            slab,
             qp,
             cq,
             window,
@@ -3550,7 +4315,105 @@ impl<'a, T: ByteTransport, D: DeviceBackend<'a>> DistributedEngine<'a, T, D> {
             reveal(DistributedEngine::write_commit_ready);
         }
         let ghost before = self.core;
-        let res = push::push_host_frame_to_peer(
+        let res = push::push_frame_to_peer(
+            &mut self.core,
+            channel,
+            qp,
+            cq,
+            slab,
+            frame,
+            grant,
+            scratch,
+            reconnect_psn,
+            Tracked(scratch_tok),
+            Tracked(shares),
+            Tracked(instance),
+        );
+        self.restore_after_write_step(Ghost(before), Ghost(None), Tracked(instance));
+        res
+    }
+
+    pub fn push_frame_to_peer(
+        &mut self,
+        peer_idx: usize,
+        source: WriteTarget,
+        channel: &mut Channel<T, VeriCacheAttachment>,
+        qp: &mut rdma::QueuePair,
+        cq: &mut rdma::CompletionQueue,
+        frame: FrameId,
+        grant: Received<VeriCacheAttachment>,
+        scratch: &rdma::MemoryRegionSlice,
+        reconnect_psn: Option<u32>,
+        Tracked(scratch_tok): Tracked<&mut SlotToken>,
+        Tracked(shares): Tracked<&mut ShareSource>,
+        Tracked(instance): Tracked<&TransferInstance>,
+    ) -> (r: Result<VersionId, CoreError>)
+        requires
+            old(self).well_formed(),
+            old(self).write_channel_matches(peer_idx, old(channel)),
+            old(self).write_queue_matches(peer_idx, old(qp), old(cq)),
+            old(self).write_commit_ready(None),
+            peer_idx < old(self).peers_spec().len(),
+            old(qp).pd_id() == old(self).peers_spec()@[peer_idx as int].rdma_spec().qp_spec().pd_id(),
+            instance.id() == old(self).core_spec().instance_id(),
+            old(qp).effective_max_rd_atomic() > 0,
+            reconnect_psn matches Some(psn) ==> psn <= 0xffffff,
+            grant.learned(instance.id(), old(self).core_spec().node()),
+            grant.capability matches Some(cap) && cap.well_formed() && cap.access()
+                == rdma::RemoteAccess::ReadWrite && cap.share() is None && cap.slot_ref().loc.node
+                == old(qp).peer() && cap.slot_ref().is_full() && cap.slot_ref().sub_len
+                <= rdma::MAX_RDMA_MSG_LEN,
+            old(channel).received().contains_key(grant.tag),
+            grant.kind@ == old(channel).received().get(grant.tag),
+            grant.kind@ == Some(GrantKind::OwnedSlot { slot: grant.capability->Some_0.slot_ref() }),
+            grant.slot@ matches Some(tok) && slot_matches(
+                tok,
+                instance.id(),
+                grant.capability->Some_0.slot_ref(),
+                grant.statement@.closure(),
+            ),
+            grant.attachment@.valid(
+                instance.id(),
+                old(qp).peer(),
+                3,
+                grant.tag,
+                grant.user_bytes@,
+                grant.kind@,
+                grant.capability,
+                attachment_frontier(grant.share@, grant.slot@),
+                grant.statement@,
+            ),
+            scratch.well_formed(),
+            scratch.registration().gpu_device_spec() is None,
+            scratch.registration().pd_id() == old(qp).pd_id(),
+            scratch.registration().instance_id() == instance.id(),
+            scratch.registration().access().local_write,
+            scratch.slot_ref().loc.node == old(self).core_spec().node(),
+            0 < scratch.slot_ref().sub_len <= grant.capability->Some_0.slot_ref().sub_len,
+            slot_is_owned(*old(scratch_tok), instance.id(), scratch.slot_ref().loc),
+            write_admitted(slot_frontier(*old(scratch_tok)), old(self).core_spec().citations()),
+            old(shares).well_formed(),
+            old(shares).id() == instance.id(),
+            old(shares).node() == old(self).core_spec().node(),
+        ensures
+            final(self).well_formed(),
+            slot_is_owned(*final(scratch_tok), instance.id(), scratch.slot_ref().loc),
+    {
+        proof {
+            reveal(DistributedEngine::write_channel_matches);
+            reveal(DistributedEngine::write_queue_matches);
+            reveal(DistributedEngine::write_commit_ready);
+        }
+        let Some(slab) = Self::select_write_slab(&self.peers[peer_idx].rdma, &self.core, source) else {
+            push::abort_write_to_peer(channel, grant)?;
+            return Err(CoreError::UnsupportedTier);
+        };
+        if !slab.owns_frame(frame) {
+            push::abort_write_to_peer(channel, grant)?;
+            return Err(CoreError::InvalidArgument);
+        }
+        let ghost before = self.core;
+        let res = push::push_frame_to_peer(
             &mut self.core,
             channel,
             qp,
@@ -3632,10 +4495,14 @@ impl<'a, T: ByteTransport, D: DeviceBackend<'a>> DistributedEngine<'a, T, D> {
         }
         let ghost before = self.core;
         let ghost frame = old(grant).write_handle.frame;
-        let res = push::revoke_write_grant_cooperative_first(
+        let slab = Self::write_release_slab(
+            &self.peers[peer_idx].rdma, &self.core, grant.write_handle.tier, grant.write_handle.frame,
+        );
+        let res = push::revoke_write_grant_cooperative_first_with_slab(
             &mut self.core,
             channel,
             grant,
+            slab,
             window,
             qp,
             cq,
@@ -5632,6 +6499,89 @@ impl<'a, T: ByteTransport, D: DeviceBackend<'a>> DistributedEngine<'a, T, D> {
                 frame,
             );
             device.lemma_frame_ownership(frame);
+        }
+        let sync_point = device.frame_sync_point(frame);
+        Ok(Some(GpuLease { handle, version, frame, sync_point, cap }))
+    }
+
+    /// Acquire a caller-owned read lease on a published frame in the device slab.
+    pub fn get_lease_gpu_by_frame(
+        &mut self,
+        Tracked(instance): Tracked<&TransferInstance>,
+        Tracked(shares): Tracked<&mut ShareSource>,
+        frame: FrameId,
+    ) -> (r: BackendResult<Option<GpuLease>>)
+        requires
+            old(self).well_formed(),
+            instance.id() == old(self).core_spec().instance_id(),
+            old(shares).well_formed(),
+            old(shares).id() == old(self).core_spec().instance_id(),
+            old(shares).node() == old(self).core_spec().node(),
+        ensures
+            final(self).well_formed(),
+            final(self).host_spec() == old(self).host_spec(),
+            final(self).device_spec() == old(self).device_spec(),
+            final(self).nvme_spec() == old(self).nvme_spec(),
+            final(self).peers_spec() == old(self).peers_spec(),
+            final(self).core_spec().spec_spec() == old(self).core_spec().spec_spec(),
+            final(shares).well_formed(),
+            final(shares).id() == old(shares).id(),
+            final(shares).node() == old(shares).node(),
+            r matches Ok(Some(lease)) ==> {
+                &&& lease.frame == frame
+                &&& lease.handle.frame_spec() == lease.frame
+                &&& final(self).device_spec().spec_ref() matches Some(c) && c.owns_device(
+                    lease.frame,
+                )
+                &&& final(self).core_spec().active_lease_matches(lease.handle)
+                &&& !final(self).core_spec().active_leases_spec()[lease.handle.slot_spec() as int]->Some_0.internal
+                &&& lease.cap@.is_cooperative()
+                &&& lease.cap@.instance_id() == final(self).core_spec().instance_id()
+                &&& lease.cap@.loc() == final(self).core_spec().frames_spec().frame(
+                    lease.frame,
+                ).slot.loc
+                &&& lease.cap@.share()
+                    == final(self).core_spec().active_leases_spec()[lease.handle.slot_spec() as int]->Some_0.share@
+                &&& read_admitted(lease.cap@.frontier(), final(self).core_spec().citations())
+                &&& lease.cap@.frontier().readers.is_empty()
+                &&& final(self).core_spec().frames_spec().returned_reads(
+                    lease.frame,
+                    lease.cap@,
+                    Ticket::NONE,
+                    final(self).core_spec().kernel_view(),
+                )
+            },
+    {
+        hide(CacheCore::well_formed);
+        let Some(device) = self.device.as_ref() else {
+            return Ok(None);
+        };
+        proof { device.lemma_device_layout(&self.core); }
+        if !device.owns_device_frame(frame) || self.core.frame_state(frame) != Some(STATE_PUBLISHED) {
+            return Ok(None);
+        }
+        let ghost before = self.core;
+        let (handle, version, _cert, cap) = self.core.acquire_local_lease(
+            frame,
+            false,
+            Tracked(shares),
+            Tracked(instance),
+        )?;
+        proof {
+            lemma_core_transition_no_event(&before, &self.core, None, None);
+            Self::lemma_preserve_siblings(
+                &before,
+                &self.core,
+                CoreFootprint::preserve_all(None, None),
+                self.host,
+                &self.host_ctx,
+                &self.device,
+                &self.nvme,
+                self.peers@,
+            );
+            assert(self.core.all_versions_bound()) by {
+                reveal(FrameTable::same_directory);
+            }
         }
         let sync_point = device.frame_sync_point(frame);
         Ok(Some(GpuLease { handle, version, frame, sync_point, cap }))

@@ -74,6 +74,7 @@ pub struct MemoryWindow<'a> {
     pub(super) addr: u64,
     pub(super) len: u64,
     pub(super) rkey: u32,
+    target_is_gpu: bool,
 }
 
 pub fn alloc_window<'a>(
@@ -102,6 +103,7 @@ pub fn alloc_window<'a>(
             addr: 0,
             len: 0,
             rkey,
+            target_is_gpu: false,
         },
     )
 }
@@ -162,6 +164,11 @@ impl<'a> MemoryWindow<'a> {
                 <= u64::MAX && self.len > 0,
             _ => true,
         }
+    }
+
+    /// Whether the last posted bind targets device memory.
+    pub fn target_is_gpu(&self) -> bool {
+        self.target_is_gpu
     }
 
     pub fn next_rkey(&self) -> u32 {
@@ -629,6 +636,7 @@ pub fn post_or_prepare_bind_window(
     mw.addr = addr;
     mw.len = len;
     mw.rkey = next_rkey;
+    mw.target_is_gpu = mr.gpu_device.is_some();
     cq.in_flight_count += 1;
     proof {
         let target_slot = slice.slot_ref();

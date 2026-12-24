@@ -22,7 +22,7 @@ use foundation::tracked::{closure_from, knowledge_of, Frontier};
 use transfer_core::context::*;
 use transfer_core::domain::{DeviceId, SlotRef, TransferEvent};
 #[cfg(verus_only)]
-use transfer_core::domain::{EventSource, SlotLoc};
+use transfer_core::domain::{EventSource, SlotLoc, splice_bytes, write_access};
 use transfer_core::memory::RdmaRegisterableSlab;
 use vstd::prelude::*;
 #[cfg(verus_only)]
@@ -658,6 +658,58 @@ pub trait DeviceBackend<'a>: Sized {
             Some(slice) => Some(slice.device_addr()),
             None => None,
         }
+    }
+
+    /// Base address and geometry of a device slab available for external compute.
+    fn device_slab_info(&self) -> (r: Option<(usize, usize, u32, FrameId)>)
+        requires
+            self.buffer_spec().reg_well_formed(),
+        ensures
+            r matches Some((_, size, count, first)) ==> size == self.buffer_spec().reg_slot_len()
+                && count == self.device_num_frames_spec() && first == self.device_first_frame_spec(),
+    {
+        None
+    }
+
+    /// Record a completed external write after the caller synchronizes its device work.
+    fn record_external_device_write<'s>(
+        &self,
+        ctx: &mut SyncContext,
+        Tracked(instance): Tracked<&TransferInstance>,
+        dst: &Self::Slice<'s>,
+        Tracked(tok): Tracked<&mut SlotToken>,
+        Tracked(infos): Tracked<&SubmittedMap>,
+        Tracked(knows): Tracked<&Knows>,
+        Ghost(cited): Ghost<ISet<TransferEvent>>,
+    ) -> (r: Option<(Tracked<Completion>, Ghost<Seq<u8>>)>)
+        requires
+            old(ctx).ready(instance.id(), dst.slot_ref().loc.node),
+            dst.well_formed(),
+            dst.slot_ref().loc.space.is_gpu(),
+            dst.instance_id() == instance.id(),
+            slot_is_owned(*old(tok), instance.id(), dst.slot_ref().loc),
+            infos.instance_id() == instance.id(),
+            knows.instance_id() == instance.id(),
+            cited.subset_of(infos.dom()),
+            knowledge_of(dst.slot_ref().loc.node, cited).subset_of(knows.set()),
+            write_admitted(slot_frontier(*old(tok)), closure_from(infos.map(), cited)),
+        ensures
+            r is None ==> *final(ctx) == *old(ctx) && *final(tok) == *old(tok),
+            r matches Some((completion, bytes)) ==> {
+                &&& final(ctx).stepped(*old(ctx))
+                &&& slot_owned(
+                    *final(tok), instance.id(), dst.slot_ref().loc,
+                    Frontier { last_writer: Some(old(ctx).source@.next_event()), readers: ISet::empty() },
+                )
+                &&& bytes@.len() == dst.slot_ref().sub_len
+                &&& completion@.records(
+                    instance.id(), old(ctx).source@.next_event(), write_access(dst.slot_ref()),
+                    splice_bytes(dst.slot_ref(), bytes@), closure_from(infos.map(), cited),
+                    IMap::empty(),
+                )
+            },
+    {
+        None
     }
 
     fn active_put_count(&self) -> (count: usize)

@@ -550,6 +550,25 @@ impl<'a> DeviceBackend<'a> for CudaBackend<'a> {
         }
     }
 
+    fn device_slab_info(&self) -> Option<(usize, usize, u32, FrameId)> {
+        Some(CudaBackend::device_slab_info(self))
+    }
+
+    fn record_external_device_write<'s>(
+        &self,
+        ctx: &mut SyncContext,
+        Tracked(instance): Tracked<&TransferInstance>,
+        dst: &Self::Slice<'s>,
+        Tracked(tok): Tracked<&mut SlotToken>,
+        Tracked(infos): Tracked<&SubmittedMap>,
+        Tracked(knows): Tracked<&Knows>,
+        Ghost(cited): Ghost<ISet<TransferEvent>>,
+    ) -> Option<(Tracked<Completion>, Ghost<Seq<u8>>)> {
+        Some(cuda::record_external_device_write(
+            ctx, Tracked(instance), dst, Tracked(tok), Tracked(infos), Tracked(knows), Ghost(cited),
+        ))
+    }
+
     fn active_put_count(&self) -> usize {
         CudaBackend::active_put_count(self)
     }
