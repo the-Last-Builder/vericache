@@ -143,9 +143,17 @@ pub(super) fn select_type2_rdma_device(
 ) -> Result<DeviceContext, CacheError> {
     let count = DeviceContext::count()
         .map_err(|e| CacheError::Init(format!("ibv_get_device_list failed: {e:?}")))?;
+    let mut last_open_err: Option<(u32, RdmaError)> = None;
     for index in 0..count {
-        let device = DeviceContext::open(index, caps.node)
-            .map_err(|e| CacheError::Init(format!("open verbs device {index} failed: {e:?}")))?;
+        let device = match DeviceContext::open(index, caps.node) {
+            Ok(dev) => dev,
+            Err(e) => {
+                // Skip offline/wedged HCAs (e.g. EAGAIN on another port) so a
+                // healthy requested NIC at a higher device index can still open.
+                last_open_err = Some((index, e));
+                continue;
+            }
+        };
         if requested.is_some_and(|name| name != device.name()) {
             let _ = device.close();
             continue;
@@ -177,10 +185,16 @@ pub(super) fn select_type2_rdma_device(
         }
         let _ = device.close();
     }
-    Err(CacheError::Init(format!(
-        "no usable Type-2B RDMA device matching {}",
-        requested.unwrap_or("any")
-    )))
+    Err(CacheError::Init(match last_open_err {
+        Some((idx, err)) => format!(
+            "no usable Type-2B RDMA device matching {} (skipped device {idx}: {err:?})",
+            requested.unwrap_or("any")
+        ),
+        None => format!(
+            "no usable Type-2B RDMA device matching {}",
+            requested.unwrap_or("any")
+        ),
+    }))
 }
 
 } // verus!
